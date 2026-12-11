@@ -76,3 +76,35 @@ test("a reported reaction requires checking even when the model schedules the pr
   assert.equal(plan.assessments[0].status, "check");
   assert.equal(plan.morning.length, 0);
 });
+
+test("two forms in the same product line are possible matches rather than the same product", () => {
+  const { products } = buildCareContext([
+    { id: "balm", data: { productName: "Librederm Cerafavit бальзам" } },
+    { id: "toner", data: { productName: "Aravia тоник с ниацинамидом" } },
+  ], [{
+    role: "ai",
+    text: "Соберу варианты.\nLibrederm Cerafavit лёгкий крем\nAravia сыворотка с ниацинамидом 5%",
+  }], null);
+  assert.ok(products.every(product => !product.prior && product.possiblePrior));
+});
+
+test("a product called unsuitable by the plan is removed from all scheduled steps", () => {
+  const { products } = buildCareContext(shelf, [advice], null);
+  const plan = applyCareAssessments({
+    assessments: [{ productId: "1", status: "use" }],
+    morning: [item], evenings: [{ days: [1], steps: [item] }], spot: [item], weekly: [item],
+    rules: ["Orchid Calm Barrier не подходит для этого ухода"],
+  }, products);
+  assert.equal(plan.assessments[0].status, "check");
+  assert.deepEqual([plan.morning, plan.evenings[0].steps, plan.spot, plan.weekly], [[], [], [], []]);
+});
+
+test("a medicine is left for separate verification even when the model schedules it", () => {
+  const { products } = buildCareContext([
+    { id: "treatment", data: { productName: "Базирон АС 5%" } },
+  ], [], null);
+  const plan = applyCareAssessments({ assessments: [{ productId: "1", status: "use" }], spot: [item] }, products);
+  assert.equal(plan.assessments[0].status, "check");
+  assert.match(plan.assessments[0].reason, /лекарственный/u);
+  assert.equal(plan.spot.length, 0);
+});

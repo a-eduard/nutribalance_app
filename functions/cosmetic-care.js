@@ -1,11 +1,12 @@
 "use strict";
 
 const STATUSES = new Set(["use", "reserve", "skip", "check"]);
-const ADVICE = /рекоменд|советую|можешь (?:купить|взять)|стоит (?:купить|взять)|подойд[её]т|выбирай/iu;
+const ADVICE = /рекоменд|советую|можешь (?:купить|взять)|стоит (?:купить|взять)|подойд[её]т|выбирай|соберу|что купить/iu;
 const NEGATED = /не (?:рекоменд|совет|подойд)|избегай|не подходит/iu;
 const REACTION = /жж[её]ни|покраснен|раздражен|сыпь|от[её]к/iu;
 const NO_REACTION = /(?:нет|без|не (?:было|вызвал|появил))\s+(?:никак\w*\s+)?(?:жж|покрасн|раздраж|сып|от[её]к)/iu;
-const GENERIC = new Set(["крем", "гель", "тоник", "тонер", "лицо", "лица", "кожи", "сыворотка", "очищение", "spf", "serum", "cream", "gel", "cleanser"]);
+const GENERIC = new Set(["крем", "бальзам", "гель", "тоник", "тонер", "лосьон", "лицо", "лица", "кожи", "сыворотка", "очищение", "spf", "serum", "balm", "cream", "gel", "toner", "lotion", "cleanser"]);
+const MEDICATION = /(?:^| )(?:базирон|baziron|скинорен|skinoren)(?: |$)/u;
 
 function text(value, max = 180) {
   return typeof value === "string" ? value.replace(/\s+/gu, " ").trim().slice(0, max) : "";
@@ -23,7 +24,7 @@ function mentionsProduct(sentence, name) {
 function closeProductMention(sentence, name) {
   const tokens = [...new Set(name.split(" ").filter(word => word.length >= 3 && !GENERIC.has(word)))];
   const words = new Set(normalize(sentence).split(" "));
-  return tokens.length >= 3 && tokens.filter(word => words.has(word)).length >= Math.max(2, Math.ceil(tokens.length * 0.65));
+  return tokens.length >= 2 && tokens.filter(word => words.has(word)).length >= Math.max(2, Math.ceil(tokens.length * 0.65));
 }
 
 function ingredients(entries) {
@@ -62,6 +63,7 @@ function buildCareContext(shelf, messages, skin) {
     }
     return [{
       id, key, name, type: text(data.productType, 80), good, watch,
+      medication: MEDICATION.test(exactName),
       skinTypes: (Array.isArray(data.skinTypes) ? data.skinTypes : []).map(x => text(x, 45)).filter(Boolean).slice(0, 5),
       pregnancy: text(data.pregnancy, 45), pregnancyNote: text(data.pregnancyNote, 180),
       howToUse: text(data.howToUse), basedOnName: data.basedOnName !== false,
@@ -87,6 +89,12 @@ function assessCareProducts(rawAssessments, products) {
   }
   return products.map(product => {
     const row = byKey.get(product.key);
+    if (product.medication) {
+      return {
+        productId: product.id, product: product.name, key: product.key, status: "check",
+        reason: "Это лекарственный препарат. Схему применения проверь по инструкции или с врачом.",
+      };
+    }
     let status = row?.status ?? "check";
     let reason = text(row?.reason, 260);
     if (status === "use" && product.reaction) {
@@ -113,7 +121,16 @@ function assessCareProducts(rawAssessments, products) {
 }
 
 function applyCareAssessments(plan, products) {
-  const assessments = assessCareProducts(plan.assessments, products);
+  const rules = (Array.isArray(plan.rules) ? plan.rules : []).filter(rule => typeof rule === "string");
+  const assessments = assessCareProducts(plan.assessments, products).map(item => {
+    if (item.status !== "use") return item;
+    const conflict = rules.some(rule =>
+      /не подход|исключи.*из ухода|не добавляй.*в уход/iu.test(rule)
+      && mentionsProduct(rule, normalize(item.product)));
+    return conflict ? {
+      ...item, status: "check", reason: "В оценке есть противоречие. Уточни, для какой зоны и в каких условиях подходит это средство.",
+    } : item;
+  });
   const allowed = new Map(assessments.filter(item => item.status === "use").map(item => [item.key, item]));
   const resolve = (rows) => (Array.isArray(rows) ? rows : []).flatMap(row => {
     const product = allowed.get(row?.productId);
@@ -125,6 +142,7 @@ function applyCareAssessments(plan, products) {
     evenings: Array.isArray(plan.evenings) ? plan.evenings.map(e => ({ ...e, steps: resolve(e?.steps) })) : [],
     spot: resolve(plan.spot),
     weekly: resolve(plan.weekly),
+    rules,
     assessments: assessments.map(({ key, ...item }) => item),
   };
 }

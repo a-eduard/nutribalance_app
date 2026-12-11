@@ -643,22 +643,22 @@ packages:
       url: "https://pub.dev"
     source: hosted
     version: "2.0.33"
-  flutter_rustore_billing:
+  flutter_rustore_pay:
     dependency: "direct main"
     description:
-      name: flutter_rustore_billing
-      sha256: bbb65b5afcfa676f4ef3a4084fc188bb80ec722392576db80355dc80ce7ce93b
+      name: flutter_rustore_pay
+      sha256: a3dc07773f11fe2b3c3b9a985bb1dde8bfa52f6be7b4a157edfd514bb17e6d78
       url: "https://pub.dev"
     source: hosted
-    version: "7.0.1"
+    version: "11.2.0"
   flutter_rustore_review:
     dependency: "direct main"
     description:
       name: flutter_rustore_review
-      sha256: cf5bb02f0081928db2934fc95df57f0cb5715bd968f4f3b439c002a6f7d46355
+      sha256: "1b1feacdbb1007fad58c6fb14975ed4eb73587f9dbb584b9fc260f834ce3ae23"
       url: "https://pub.dev"
     source: hosted
-    version: "7.0.1"
+    version: "10.5.5"
   flutter_svg:
     dependency: "direct main"
     description:

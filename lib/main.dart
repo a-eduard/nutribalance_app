@@ -7,7 +7,6 @@ import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:flutter_rustore_billing/flutter_rustore_billing.dart';
 import 'package:intl/date_symbol_data_local.dart';
 
 import 'firebase_options.dart';
@@ -67,12 +66,6 @@ Future<void> main() async {
     FirebaseMessaging.onBackgroundMessage(_firebaseMessagingBackgroundHandler);
   } catch (e) {
     debugPrint('⚠️ FCM background handler error: $e');
-  }
-
-  try {
-    RustoreBillingClient.initialize('2063702590', 'nutribalance', kDebugMode);
-  } catch (e) {
-    debugPrint("⚠️ RuStore Billing не доступен: $e");
   }
 
   await Future.wait<void>([

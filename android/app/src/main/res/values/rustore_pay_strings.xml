@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="rustore_pay_scheme" translatable="false">nutribalance</string>
+    <string name="rustore_console_app_id" translatable="false">2063702590</string>
+</resources>

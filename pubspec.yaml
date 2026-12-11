@@ -56,9 +56,8 @@ dependencies:
   phosphor_flutter: ^2.1.0
   table_calendar: ^3.2.0
   file_picker: ^10.3.10
-  flutter_rustore_billing: ^7.0.0
-  # Окно оценки RuStore. Версия совпадает с billing: все SDK RuStore должны быть одной версии.
-  flutter_rustore_review: 7.0.1
+  flutter_rustore_pay: 11.2.0
+  flutter_rustore_review: 10.5.5
 
   # PDF Export (ПРАВИЛЬНОЕ РАСПОЛОЖЕНИЕ)
   pdf: ^3.11.0

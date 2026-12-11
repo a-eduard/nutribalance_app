@@ -41,12 +41,13 @@
                 <action android:name="android.intent.action.MAIN"/>
                 <category android:name="android.intent.category.LAUNCHER"/>
             </intent-filter>
-            <!-- Возврат в приложение после оплаты через СБП/банк (deeplinkScheme RuStore Billing) -->
+            <meta-data android:name="flutter_deeplinking_enabled" android:value="false" />
+            <!-- Возврат в приложение после оплаты через СБП или банк. -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW"/>
                 <category android:name="android.intent.category.DEFAULT"/>
                 <category android:name="android.intent.category.BROWSABLE"/>
-                <data android:scheme="nutribalance"/>
+                <data android:scheme="@string/rustore_pay_scheme"/>
             </intent-filter>
             <!-- Health Connect: экран «зачем приложению доступ» (Android 13 и ниже) -->
             <intent-filter>
@@ -66,6 +67,12 @@
             </intent-filter>
         </activity-alias>
 
+        <meta-data
+            android:name="sdk_pay_scheme_value"
+            android:value="@string/rustore_pay_scheme" />
+        <meta-data
+            android:name="console_app_id_value"
+            android:value="@string/rustore_console_app_id" />
         <meta-data
             android:name="flutterEmbedding"
             android:value="2" />

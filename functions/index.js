@@ -27,18 +27,15 @@ const { getFirestore, FieldValue, FieldPath, Timestamp } = require("firebase-adm
 const { getMessaging } = require("firebase-admin/messaging");
 const { getStorage } = require("firebase-admin/storage");
 const { GoogleGenerativeAI } = require("@google/generative-ai");
+const { createPayments } = require("./rustore-payments");
 
 initializeApp();
 
 const db = getFirestore();
+const ruStorePayments = createPayments(db);
+Object.assign(exports, ruStorePayments.handlers);
 
 const geminiKey = defineString("GEMINI_API_KEY");
-
-// Ключи RuStore (из .env) — оставлены для будущей серверной проверки через прокси в РФ.
-// eslint-disable-next-line no-unused-vars
-const ruStoreKeyId = defineString("RUSTORE_KEY_ID", { default: "" });
-// eslint-disable-next-line no-unused-vars
-const ruStorePrivateKey = defineString("RUSTORE_PRIVATE_KEY", { default: "" });
 
 const SUPPORT_ADMIN_UID = "VlTTLh2o7GVaXUzw32sNUtQ6alD3";
 // Модели. С 01.12.2026 gemini-2.5-flash выключается (редирект на 3.5-flash-lite) —
@@ -889,73 +886,6 @@ exports.weeklyInsights = onCall({ maxInstances: 10, timeoutSeconds: 90 }, async 
 // ==========================================
 // 7. ПОКУПКИ И ПРОМОКОДЫ
 // ==========================================
-const PRODUCTS = {
-  "eva_sub_1_month": { type: "pro", days: 30 },
-  "eva_sub_1_month_promo": { type: "pro", days: 30 },
-  "eva_sub_1_year": { type: "pro", days: 365 },
-  "eva_sub_1_year_promo": { type: "pro", days: 365 },
-  // С версии 2.0 — новые цены (449 / 2 990 ₽). Старые продукты остаются для старых версий приложения.
-  "eva_pro_month": { type: "pro", days: 30 },
-  "eva_pro_month_promo": { type: "pro", days: 30 },
-  "eva_pro_year": { type: "pro", days: 365 },
-  "eva_pro_year_promo": { type: "pro", days: 365 },
-  "specialist_chat_monthly": { type: "specialist", days: 30 },
-};
-
-exports.verifyRuStorePurchase = onCall(async (request) => {
-  const uid = requireAuth(request);
-  const { purchaseToken, productId } = request.data || {};
-  const product = PRODUCTS[productId];
-  if (!product) throw new HttpsError("invalid-argument", "Неизвестный продукт.");
-  if (typeof purchaseToken !== "string" || purchaseToken.length < 8 || purchaseToken.length > 200) {
-    throw new HttpsError("invalid-argument", "Некорректный purchaseToken.");
-  }
-
-  // ВНИМАНИЕ: API RuStore недоступно из-за рубежа (Cloud Functions работают в США),
-  // поэтому полноценная серверная проверка чека требует прокси в РФ
-  // (например, Yandex Cloud Function). До этого момента защищаемся так:
-  // 1) только авторизованные пользователи; 2) только известные продукты;
-  // 3) одна покупка (purchaseId) = один аккаунт и одно применение.
-  const purchaseRef = db.collection("purchases").doc(purchaseToken.replace(/[^A-Za-z0-9_-]/g, "_"));
-  const userRef = db.collection("users").doc(uid);
-
-  try {
-    const result = await db.runTransaction(async (tx) => {
-      const [pSnap, uSnap] = await Promise.all([tx.get(purchaseRef), tx.get(userRef)]);
-      const user = uSnap.exists ? uSnap.data() : {};
-      if (pSnap.exists) {
-        const p = pSnap.data();
-        if (p.uid !== uid) throw new HttpsError("permission-denied", "Покупка привязана к другому аккаунту.");
-        // Продление подписки: та же покупка может продлить доступ не чаще одного раза за период.
-        const lastTs = p.lastExtendedAt || p.createdAt;
-        const last = lastTs && lastTs.toDate ? lastTs.toDate() : new Date(0);
-        const minGapMs = Math.max(product.days - 3, 1) * 86400000;
-        if (Date.now() - last.getTime() < minGapMs) return { success: true, alreadyApplied: true };
-        tx.update(purchaseRef, { lastExtendedAt: FieldValue.serverTimestamp(), renewals: FieldValue.increment(1) });
-      } else {
-        tx.set(purchaseRef, { uid, productId, createdAt: FieldValue.serverTimestamp(), lastExtendedAt: FieldValue.serverTimestamp(), verified: false });
-      }
-      if (product.type === "specialist") {
-        const cur = user.specialistUntil && user.specialistUntil.toDate ? user.specialistUntil.toDate() : new Date();
-        const base = cur > new Date() ? cur : new Date();
-        const until = new Date(base.getTime() + product.days * 86400000);
-        tx.set(userRef, { hasSpecialistAccess: true, specialistUntil: Timestamp.fromDate(until) }, { merge: true });
-      } else {
-        const cur = user.proUntil && user.proUntil.toDate ? user.proUntil.toDate() : new Date();
-        const base = cur > new Date() ? cur : new Date();
-        const until = new Date(base.getTime() + product.days * 86400000);
-        tx.set(userRef, { isPro: true, proUntil: Timestamp.fromDate(until) }, { merge: true });
-      }
-      return { success: true };
-    });
-    return { ...result, message: product.type === "specialist" ? "Доступ к специалисту открыт" : "Подписка успешно активирована" };
-  } catch (error) {
-    if (error instanceof HttpsError) throw error;
-    console.error("🚨 verifyRuStorePurchase:", error);
-    throw new HttpsError("internal", "Ошибка активации подписки");
-  }
-});
-
 /** Промокоды проверяются на сервере (раньше START3 выдавал Premium прямо с клиента). */
 exports.redeemPromo = onCall(async (request) => {
   const uid = requireAuth(request);
@@ -988,15 +918,13 @@ exports.redeemPromo = onCall(async (request) => {
 
   const userRef = db.collection("users").doc(uid);
   return db.runTransaction(async (tx) => {
-    const snap = await tx.get(userRef);
+    const [snap, account] = await Promise.all([tx.get(userRef), tx.get(ruStorePayments.accountRef(uid))]);
     const user = snap.exists ? snap.data() : {};
     const used = Array.isArray(user.usedPromoCodes) ? user.usedPromoCodes : [];
     if (used.includes(code)) throw new HttpsError("already-exists", "Вы уже использовали этот промокод");
-    const cur = user.proUntil && user.proUntil.toDate ? user.proUntil.toDate() : new Date();
-    const base = isProActive(user) && cur > new Date() ? cur : new Date();
-    const until = new Date(base.getTime() + promo.days * 86400000);
-    tx.set(userRef, { isPro: true, proUntil: Timestamp.fromDate(until), usedPromoCodes: FieldValue.arrayUnion(code) }, { merge: true });
-    return { type: "trial", days: promo.days, proUntil: until.getTime() };
+    const bonus = ruStorePayments.writeBonus(tx, uid, account, user, promo.days);
+    tx.set(userRef, { ...bonus.patch, usedPromoCodes: FieldValue.arrayUnion(code) }, { merge: true });
+    return { type: "trial", days: promo.days, proUntil: bonus.patch.proUntil?.toMillis() ?? null };
   });
 });
 
@@ -1542,12 +1470,6 @@ async function ensureReferralCode(uid) {
   throw new HttpsError("internal", "Не удалось создать код. Попробуйте ещё раз.");
 }
 
-function extendPro(user, days) {
-  const cur = user.proUntil && user.proUntil.toDate ? user.proUntil.toDate() : new Date();
-  const base = isProActive(user) && cur > new Date() ? cur : new Date();
-  return new Date(base.getTime() + days * DAY_MS);
-}
-
 async function accountAgeDays(uid) {
   try {
     const u = await getAuth().getUser(uid);
@@ -1567,13 +1489,15 @@ async function applyReferral(uid, code, inviterUid) {
   const userRef = db.collection("users").doc(uid);
   const inviterRef = db.collection("users").doc(inviterUid);
   const result = await db.runTransaction(async (tx) => {
-    const [uSnap, iSnap] = await Promise.all([tx.get(userRef), tx.get(inviterRef)]);
+    const [uSnap, iSnap, userAccount, inviterAccount] = await Promise.all([
+      tx.get(userRef), tx.get(inviterRef),
+      tx.get(ruStorePayments.accountRef(uid)), tx.get(ruStorePayments.accountRef(inviterUid)),
+    ]);
     const user = uSnap.exists ? uSnap.data() : {};
     if (user.referredBy) throw new HttpsError("already-exists", "Код подруги уже применён");
-    const until = extendPro(user, REFERRAL_DAYS);
+    const bonus = ruStorePayments.writeBonus(tx, uid, userAccount, user, REFERRAL_DAYS);
     tx.set(userRef, {
-      isPro: true,
-      proUntil: Timestamp.fromDate(until),
+      ...bonus.patch,
       referredBy: inviterUid,
       referredAt: FieldValue.serverTimestamp(),
       usedPromoCodes: FieldValue.arrayUnion(code),
@@ -1584,21 +1508,21 @@ async function applyReferral(uid, code, inviterUid) {
       const count = toInt(inviter.referralCount, 0);
       const upd = { referralCount: count + 1 };
       if (toInt(inviter.referralRewards, 0) < REFERRAL_MAX_REWARDS) {
-        upd.isPro = true;
-        upd.proUntil = Timestamp.fromDate(extendPro(inviter, REFERRAL_DAYS));
+        const inviterBonus = ruStorePayments.writeBonus(tx, inviterUid, inviterAccount, inviter, REFERRAL_DAYS);
+        Object.assign(upd, inviterBonus.patch);
         upd.referralRewards = toInt(inviter.referralRewards, 0) + 1;
         inviterRewarded = true;
       }
       tx.set(inviterRef, upd, { merge: true });
     }
-    return { until, inviterRewarded };
+    return { proUntil: bonus.patch.proUntil?.toMillis() ?? null, inviterRewarded };
   });
   await db.collection("referral_codes").doc(code).set({ uses: FieldValue.increment(1), lastUsedAt: FieldValue.serverTimestamp() }, { merge: true }).catch(() => null);
   if (result.inviterRewarded) {
     await sendPush(inviterUid, "Подруга с тобой! 🎉", `Она присоединилась по твоему коду — тебе +${REFERRAL_DAYS} дней PRO 💗`, { type: "referral" });
   }
   // type "trial" — чтобы старые версии приложения показали обычное сообщение об активации.
-  return { type: "trial", referral: true, days: REFERRAL_DAYS, proUntil: result.until.getTime() };
+  return { type: "trial", referral: true, days: REFERRAL_DAYS, proUntil: result.proUntil };
 }
 
 exports.getReferralInfo = onCall(async (request) => {

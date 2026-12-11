@@ -21,12 +21,9 @@ import 'partner/partner_share_screen.dart';
 import 'progress_screen.dart';
 import 'health_screen.dart';
 import 'smart_questionnaire_screen.dart';
-import 'specialist_paywall_screen.dart';
 import 'weekly_insights_screen.dart';
 
 class ProfileScreen extends StatefulWidget {
-  /// Чат «Личный специалист» (платный) — скрыт до перезапуска услуги.
-  static bool showSpecialist = false;
   /// Служебные кнопки администратора (бэкфилл профилей, тест Crashlytics).
   static bool showDebugTools = false;
   const ProfileScreen({super.key});
@@ -47,7 +44,6 @@ class ProfileScreen extends StatefulWidget {
 
 class _ProfileScreenState extends State<ProfileScreen> {
   Stream<DocumentSnapshot<Map<String, dynamic>>>? _userStream;
-  bool _openingSpecialist = false;
 
   @override
   void initState() {
@@ -62,35 +58,6 @@ class _ProfileScreenState extends State<ProfileScreen> {
       await launchUrl(uri, mode: LaunchMode.externalApplication);
     } catch (_) {
       if (mounted) EvaSnack.show(context, 'Не удалось открыть ссылку', type: EvaSnackType.error);
-    }
-  }
-
-  static bool _specialistActive(Map<String, dynamic> data) {
-    if (data['hasSpecialistAccess'] != true) return false;
-    final dynamic until = data['specialistUntil'];
-    if (until is Timestamp) return until.toDate().isAfter(DateTime.now());
-    return true;
-  }
-
-  Future<void> _openSpecialist(bool hasAccess) async {
-    if (_openingSpecialist) return;
-    setState(() => _openingSpecialist = true);
-    final nav = Navigator.of(context);
-    try {
-      final bool inReview = hasAccess ? false : await DatabaseService().isAppInReview().timeout(const Duration(seconds: 6), onTimeout: () => false);
-      if (hasAccess || inReview) {
-        final spec = await DatabaseService().getSpecialistInfo().timeout(
-              const Duration(seconds: 6),
-              onTimeout: () => {'uid': ProfileScreen.supportAdminUid, 'name': 'Личный специалист'},
-            );
-        nav.push(MaterialPageRoute(builder: (_) => P2PChatScreen(otherUserId: spec['uid']!, otherUserName: spec['name']!)));
-      } else {
-        nav.push(MaterialPageRoute(builder: (_) => const SpecialistPaywallScreen()));
-      }
-    } catch (e) {
-      debugPrint('specialist: $e');
-    } finally {
-      if (mounted) setState(() => _openingSpecialist = false);
     }
   }
 
@@ -125,7 +92,6 @@ class _ProfileScreenState extends State<ProfileScreen> {
           final String nickname = (data['nickname'] ?? '').toString().trim();
           final bool pro = DatabaseService.isProActive(data);
           final DateTime? proUntil = DatabaseService.proUntil(data);
-          final bool specialist = _specialistActive(data);
           final int freeLeft = data['free_messages_left'] is num ? (data['free_messages_left'] as num).toInt() : 5;
 
           return SafeArea(
@@ -234,16 +200,6 @@ class _ProfileScreenState extends State<ProfileScreen> {
                 EvaMenuGroup(
                   title: 'Забота и поддержка',
                   children: [
-                    // Платный чат со специалистом (5 000 ₽) временно скрыт — вернём позже.
-                    if (ProfileScreen.showSpecialist)
-                    EvaMenuTile(
-                      icon: PhosphorIconsLight.star,
-                      iconColor: context.eva.gold,
-                      title: 'Личный специалист',
-                      subtitle: specialist ? 'Чат открыт' : 'Консультации живого эксперта',
-                      trailing: _openingSpecialist ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2)) : null,
-                      onTap: () => _openSpecialist(specialist),
-                    ),
                     EvaMenuTile(
                       icon: PhosphorIconsLight.heart,
                       title: 'Заботливая поддержка',

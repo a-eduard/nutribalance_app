@@ -1,9 +1,7 @@
 // Файл: lib/paywall_screen.dart
 
 import 'package:cloud_functions/cloud_functions.dart';
-import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter_rustore_billing/flutter_rustore_billing.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import 'services/subscription_service.dart';
@@ -29,8 +27,17 @@ class _PaywallScreenState extends State<PaywallScreen> {
   String _selectedPlan = 'year';
   String? _appliedPromo;
 
-  static const double _basePriceMonth = 449;
-  static const double _basePriceYear = 2990;
+  final _subscriptions = SubscriptionService();
+  Map<String, SubscriptionOffer> _offers = {};
+  bool _catalogLoading = false;
+  bool _awaitingRestore = false;
+
+  String _productId(String plan) => switch ((plan, _appliedPromo != null)) {
+    ('month', false) => SubscriptionService.month,
+    ('month', true) => SubscriptionService.monthPromo,
+    (_, false) => SubscriptionService.year,
+    (_, true) => SubscriptionService.yearPromo,
+  };
 
   late final TextEditingController _promoController;
 
@@ -38,35 +45,29 @@ class _PaywallScreenState extends State<PaywallScreen> {
   void initState() {
     super.initState();
     _promoController = TextEditingController();
-    _loadTrials();
+    _loadOffers();
     Analytics.event('paywall_view', {'source': widget.source ?? (widget.isFromProfile ? 'profile' : 'other')});
   }
 
-  /// Пробный период берём из RuStore, а не пишем вслепую: если у продукта в консоли
-  /// нет пробного периода, честно показываем оплату сразу.
-  /// null — ещё не загрузили (или RuStore недоступен): показываем нейтральный текст.
-  Map<String, int>? _trialDays;
-
-  Future<void> _loadTrials() async {
-    try {
-      final res = await RustoreBillingClient.products(['eva_pro_month', 'eva_pro_year']);
-      final Map<String, int> out = {};
-      for (final p in res.products) {
-        if (p == null) continue;
-        final t = p.subscription?.freeTrialPeriod;
-        final int days = t == null ? 0 : t.days + t.months * 30 + t.years * 365;
-        out[p.productId] = days;
-        debugPrint('RuStore product ${p.productId}: status=${p.productStatus}, trialDays=$days, price=${p.priceLabel}');
-      }
-      if (mounted && out.isNotEmpty) setState(() => _trialDays = out);
-    } catch (e) {
-      debugPrint('RuStore products: $e');
-    }
+  Future<void> _loadOffers() async {
+    if (_catalogLoading) return;
+    setState(() => _catalogLoading = true);
+    final offers = await _subscriptions.offers(SubscriptionService.premiumOffers);
+    if (!mounted) return;
+    setState(() {
+      _offers = offers;
+      _catalogLoading = false;
+      _selectAvailablePlan();
+    });
   }
 
-  int _trialFor(String plan) => _trialDays?[plan == 'month' ? 'eva_pro_month' : 'eva_pro_year'] ?? 0;
-
-  String _trialWord(int d) => d == 1 ? '1 день' : (d >= 2 && d <= 4 ? '$d дня' : '$d дней');
+  void _selectAvailablePlan() {
+    final otherPlan = _selectedPlan == 'month' ? 'year' : 'month';
+    if (!_offers.containsKey(_productId(_selectedPlan)) &&
+        _offers.containsKey(_productId(otherPlan))) {
+      _selectedPlan = otherPlan;
+    }
+  }
 
   @override
   void dispose() {
@@ -86,14 +87,6 @@ class _PaywallScreenState extends State<PaywallScreen> {
     final cleanCode = code.trim().toUpperCase();
     if (cleanCode.isEmpty) return;
 
-    // Скидочные коды применяются локально (цена фиксируется продуктом RuStore).
-    if (cleanCode == 'SALE50EVA' || cleanCode == 'SALE50') {
-      setState(() => _appliedPromo = 'SALE50');
-      Analytics.event('promo_redeemed', {'code': cleanCode, 'type': 'discount'});
-      EvaSnack.show(context, 'Промокод применён: скидка 50% ✨', type: EvaSnackType.success);
-      return;
-    }
-
     setState(() => _isLoading = true);
     try {
       final res = await FirebaseFunctions.instance
@@ -102,11 +95,27 @@ class _PaywallScreenState extends State<PaywallScreen> {
       if (!mounted) return;
       final data = res.data is Map ? res.data as Map : const {};
       final bool referral = data['referral'] == true;
-      Analytics.event('promo_redeemed', {'code': referral ? 'REFERRAL' : cleanCode, 'type': (data['type'] ?? 'trial').toString()});
       if (data['type'] == 'discount') {
-        setState(() => _appliedPromo = (data['code'] ?? 'SALE50').toString());
-        EvaSnack.show(context, 'Промокод применён: скидка ${data['percent'] ?? 50}% ✨', type: EvaSnackType.success);
+        var offers = _offers;
+        if (!offers.containsKey(SubscriptionService.monthPromo) &&
+            !offers.containsKey(SubscriptionService.yearPromo)) {
+          offers = await _subscriptions.offers(SubscriptionService.premiumOffers);
+          if (!mounted) return;
+        }
+        if (!offers.containsKey(SubscriptionService.monthPromo) &&
+            !offers.containsKey(SubscriptionService.yearPromo)) {
+          EvaSnack.show(context, 'Тариф по этому промокоду сейчас недоступен в RuStore.', type: EvaSnackType.info);
+          return;
+        }
+        setState(() {
+          _offers = offers;
+          _appliedPromo = (data['code'] ?? 'SALE50').toString();
+          _selectAvailablePlan();
+        });
+        Analytics.event('promo_redeemed', {'type': 'discount'});
+        EvaSnack.show(context, 'Промокод применён. Проверьте стоимость тарифа.', type: EvaSnackType.success);
       } else {
+        Analytics.event('promo_redeemed', {'type': referral ? 'referral' : 'trial'});
         EvaSnack.show(
           context,
           referral ? 'Код подруги принят! PRO на ${data['days'] ?? 7} дн. вам обеим 💗' : 'Промокод активирован! Premium на ${data['days'] ?? 3} дн. ✨',
@@ -162,89 +171,36 @@ class _PaywallScreenState extends State<PaywallScreen> {
   // Покупка через RuStore
   // ---------------------------------------------------------------------------
 
-  Future<void> _buySubscription(String productId) async {
-    final user = FirebaseAuth.instance.currentUser;
-    if (user == null) return;
+  Future<void> _processPayment() async {
+    final product = _productId(_selectedPlan);
+    if (!_offers.containsKey(product) || _isLoading || _catalogLoading) return;
+    await _runCheckout(restore: false, product: product);
+  }
 
-    String pToken = '';
+  Future<void> _restorePurchases() => _runCheckout(restore: true);
+
+  Future<void> _runCheckout({required bool restore, String? product}) async {
+    if (_isLoading) return;
+    setState(() => _isLoading = true);
     try {
-      final purchaseResult = await RustoreBillingClient.purchase(productId, user.uid);
-      if (purchaseResult.successPurchase == null) {
-        Analytics.event('purchase_cancelled', {'product_id': productId});
-        debugPrint("Оплата отменена пользователем или не удалась на устройстве.");
-        return;
-      }
-      pToken = purchaseResult.successPurchase!.purchaseId;
-    } catch (nativeError) {
-      debugPrint("🔥 Ошибка SDK RuStore: $nativeError");
+      final result = restore
+          ? await _subscriptions.restorePurchases(productIds: SubscriptionService.premiumProducts)
+          : await _subscriptions.purchase(product!);
       if (!mounted) return;
-      final errorText = nativeError.toString().toLowerCase();
-      if (errorText.contains('already') || errorText.contains('purchased') || errorText.contains('owned') || errorText.contains('приобретен')) {
-        EvaSnack.show(context, 'Подписка уже активна — восстанавливаем доступ…');
-        await _restorePurchases();
-      } else {
+      if (result == SubscriptionOutcome.active) {
         EvaSnack.show(
           context,
-          'Оплата отменена или RuStore недоступен. Для оплаты нужен установленный RuStore и российский сервер (без VPN).',
-          type: EvaSnackType.error,
-          duration: const Duration(seconds: 6),
+          restore ? 'Подписка Premium восстановлена ✨' : 'Моя Ева Premium подключён ✨',
+          type: EvaSnackType.success,
         );
-      }
-      return;
-    }
-
-    // Деньги списаны — подтверждаем на сервере.
-    try {
-      await FirebaseFunctions.instance
-          .httpsCallable('verifyRuStorePurchase', options: HttpsCallableOptions(timeout: const Duration(seconds: 30)))
-          .call({'productId': productId, 'purchaseToken': pToken});
-      if (!mounted) return;
-      Analytics.purchase(productId: productId);
-      EvaSnack.show(context, 'Добро пожаловать в Моя Ева Premium ✨', type: EvaSnackType.success);
-      _close();
-    } catch (serverError) {
-      debugPrint("🔥 Ошибка Firebase Cloud Function: $serverError");
-      if (!mounted) return;
-      EvaSnack.show(
-        context,
-        "Оплата прошла, но подтверждение задерживается. Нажмите «Восстановить покупки» через пару минут.",
-        type: EvaSnackType.info,
-        duration: const Duration(seconds: 8),
-      );
-    }
-  }
-
-  Future<void> _processPayment() async {
-    setState(() => _isLoading = true);
-    try {
-      final bool discount = _appliedPromo == 'SALE50';
-      final String productId = _selectedPlan == 'month'
-          ? (discount ? 'eva_pro_month_promo' : 'eva_pro_month')
-          : (discount ? 'eva_pro_year_promo' : 'eva_pro_year');
-      await _buySubscription(productId);
-    } catch (e) {
-      debugPrint("🔥 ОШИБКА ИНИЦИАЛИЗАЦИИ ПЛАТЕЖА: $e");
-      if (mounted) EvaSnack.show(context, 'Системная ошибка: $e', type: EvaSnackType.error);
-    } finally {
-      if (mounted) setState(() => _isLoading = false);
-    }
-  }
-
-  Future<void> _restorePurchases() async {
-    setState(() => _isLoading = true);
-    try {
-      final bool ok = await SubscriptionService().restorePurchases();
-      if (!mounted) return;
-      if (ok) {
-        EvaSnack.show(context, 'Покупки восстановлены ✨', type: EvaSnackType.success);
         _close();
       } else {
-        EvaSnack.show(context, 'Активных подписок не найдено.', type: EvaSnackType.info);
-      }
-    } catch (e) {
-      debugPrint("Ошибка восстановления: $e");
-      if (mounted) {
-        EvaSnack.show(context, 'Не удалось связаться с RuStore. Проверьте, что он установлен и VPN выключен.', type: EvaSnackType.error);
+        if (result == SubscriptionOutcome.pending || result == SubscriptionOutcome.checkPurchase) {
+          setState(() => _awaitingRestore = true);
+        } else if (result == SubscriptionOutcome.inactive || result == SubscriptionOutcome.cancelled) {
+          setState(() => _awaitingRestore = false);
+        }
+        EvaSnack.show(context, result.message, type: EvaSnackType.info);
       }
     } finally {
       if (mounted) setState(() => _isLoading = false);
@@ -258,8 +214,7 @@ class _PaywallScreenState extends State<PaywallScreen> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final bool discount = _appliedPromo == 'SALE50';
-    final int price = (_selectedPlan == 'month' ? _basePriceMonth : _basePriceYear).toInt() ~/ (discount ? 2 : 1);
+    final offer = _offers[_productId(_selectedPlan)];
 
     return PopScope(
       canPop: true,
@@ -300,9 +255,9 @@ class _PaywallScreenState extends State<PaywallScreen> {
                         child: Row(
                           crossAxisAlignment: CrossAxisAlignment.stretch,
                           children: [
-                            Expanded(child: _planCard(theme, 'month', '1 месяц', _basePriceMonth, 0)),
+                            Expanded(child: _planCard(theme, 'month', 'Месячный тариф')),
                             const SizedBox(width: 12),
-                            Expanded(child: _planCard(theme, 'year', '1 год', _basePriceYear, 5388, badge: 'Выгода 45%', note: '≈ 249 ₽ в месяц')),
+                            Expanded(child: _planCard(theme, 'year', 'Годовой тариф')),
                           ],
                         ),
                       ),
@@ -320,17 +275,19 @@ class _PaywallScreenState extends State<PaywallScreen> {
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       EvaPrimaryButton(
-                        label: discount
-                            ? 'Оплатить со скидкой'
-                            : (_trialFor(_selectedPlan) > 0 ? 'Попробовать ${_trialWord(_trialFor(_selectedPlan))} бесплатно' : 'Оформить подписку'),
-                        loading: _isLoading,
-                        onPressed: _processPayment,
+                        label: _awaitingRestore
+                            ? 'Восстановить покупки'
+                            : offer == null ? 'Загрузить тарифы' : 'Оформить подписку',
+                        loading: _isLoading || _catalogLoading,
+                        onPressed: _awaitingRestore
+                            ? _restorePurchases
+                            : offer == null ? _loadOffers : _processPayment,
                       ),
                       const SizedBox(height: 8),
                       Text(
-                        (!discount && _trialFor(_selectedPlan) > 0)
-                            ? '${_trialWord(_trialFor(_selectedPlan))} бесплатно, затем $price ₽ / ${_selectedPlan == 'month' ? 'месяц' : 'год'}. Отмена в любой момент в RuStore.'
-                            : '$price ₽ / ${_selectedPlan == 'month' ? 'месяц' : 'год'}, продление автоматически. Отмена в любой момент в RuStore.',
+                        offer?.terms ?? (_catalogLoading
+                            ? 'Загружаем условия из RuStore.'
+                            : 'Условия тарифа пока недоступны. Попробуйте загрузить их снова.'),
                         textAlign: TextAlign.center,
                         style: theme.textTheme.bodySmall,
                       ),
@@ -339,7 +296,13 @@ class _PaywallScreenState extends State<PaywallScreen> {
                         alignment: WrapAlignment.center,
                         children: [
                           TextButton(onPressed: _isLoading ? null : _showPromoDialog, child: Text(_appliedPromo != null ? 'Промокод $_appliedPromo ✓' : 'Промокод')),
-                          TextButton(onPressed: _isLoading ? null : _restorePurchases, child: const Text('Восстановить покупки')),
+                          if (!_awaitingRestore)
+                            TextButton(onPressed: _isLoading ? null : _restorePurchases, child: const Text('Восстановить покупки')),
+                          if (_appliedPromo != null)
+                            TextButton(onPressed: _isLoading ? null : () => setState(() {
+                              _appliedPromo = null;
+                              _selectAvailablePlan();
+                            }), child: const Text('Убрать промокод')),
                           TextButton(
                             onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const InviteFriendScreen())),
                             child: const Text('Неделя PRO за подругу 💗'),
@@ -386,14 +349,13 @@ class _PaywallScreenState extends State<PaywallScreen> {
     );
   }
 
-  Widget _planCard(ThemeData theme, String planId, String title, double basePrice, double oldPrice, {String? badge, String? note}) {
+  Widget _planCard(ThemeData theme, String planId, String title) {
     final bool selected = _selectedPlan == planId;
-    final bool discount = _appliedPromo == 'SALE50';
-    final int finalPrice = (discount ? basePrice / 2 : basePrice).toInt();
+    final offer = _offers[_productId(planId)];
     final palette = context.eva;
 
     return EvaPressable(
-      onTap: () => setState(() => _selectedPlan = planId),
+      onTap: _isLoading || _catalogLoading ? null : () => setState(() => _selectedPlan = planId),
       child: AnimatedContainer(
         duration: const Duration(milliseconds: 200),
         padding: const EdgeInsets.all(2),
@@ -409,26 +371,14 @@ class _PaywallScreenState extends State<PaywallScreen> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              if (badge != null) ...[
-                EvaPill(text: badge, color: palette.gold, solid: true),
-                const SizedBox(height: 10),
-              ] else
-                const SizedBox(height: 32),
               Text(title, style: theme.textTheme.titleMedium?.copyWith(color: selected ? theme.colorScheme.primary : theme.colorScheme.onSurface)),
               const SizedBox(height: 6),
-              // Зачёркнутая цена — только честная: годовая в сравнении с 12 месяцами помесячно.
-              if (oldPrice > basePrice)
-                Text(
-                  '${oldPrice.toInt()} ₽',
-                  style: theme.textTheme.bodySmall?.copyWith(decoration: TextDecoration.lineThrough),
-                )
-              else
-                const SizedBox(height: 18),
-              Text('$finalPrice ₽', style: theme.textTheme.headlineLarge),
-              if (note != null) ...[
-                const SizedBox(height: 6),
-                Text(note, style: theme.textTheme.labelMedium?.copyWith(color: palette.gold)),
-              ],
+              Text(
+                offer == null ? (_catalogLoading ? 'Загрузка…' : 'Недоступен') : offer.price,
+                style: offer == null ? theme.textTheme.bodyMedium : theme.textTheme.titleLarge,
+              ),
+              if (offer != null)
+                Text('за ${offer.period}', style: theme.textTheme.bodySmall),
             ],
           ),
         ),

@@ -1,6 +1,6 @@
 import { createServer } from "node:http";
 import WebSocket, { WebSocketServer } from "ws";
-import { SAMPLE_RATE, yandexSessionSettings } from "./yandex.js";
+import { SAMPLE_RATE } from "./settings.js";
 
 const MAX_INPUT_BYTES = 32 * 1024;
 const MAX_BUFFERED_BYTES = 192 * 1024;
@@ -36,7 +36,6 @@ export function createGateway({
   authenticate,
   quota,
   openProvider,
-  voice,
   report = () => {},
   now = Date.now,
 }) {
@@ -103,8 +102,6 @@ export function createGateway({
     let provider;
     let ended = false;
     let ready = false;
-    let userSpeaking = false;
-    let responseId = null;
     let alive = true;
     let incomingBytes = 0;
     const finishOnShutdown = () => finish("error", "disconnected");
@@ -122,7 +119,7 @@ export function createGateway({
       alive = false;
       client.ping();
     }, HEARTBEAT_MS);
-    const sendProvider = (event) => checkedSend(provider, JSON.stringify(event));
+    const sendProvider = (event) => checkedSend(provider.socket, JSON.stringify(event));
 
     client.on("pong", () => { alive = true; });
     client.on("close", () => finish("ended", "client_closed"));
@@ -142,64 +139,50 @@ export function createGateway({
       if (incomingBytes > SAMPLE_RATE * 2 * ((now() - started) / 1000 + 2)) {
         return finish("error", "invalid_audio");
       }
-      if (!sendProvider({ type: "input_audio_buffer.append", audio: data.toString("base64") })) {
-        finish("error", "disconnected");
+      try {
+        const message = provider.audioMessage(data);
+        if (message && !sendProvider(message)) finish("error", "disconnected");
+      } catch {
+        finish("error", "invalid_audio");
       }
     });
 
     if (usableMs === 0) return finish("ended", "time_limit");
     try {
       provider = openProvider();
-      provider.on("error", () => finish("error", "provider_unavailable"));
-      provider.on("close", () => finish("error", "provider_unavailable"));
-      provider.on("open", () => {
-        if (!ended && !sendProvider(yandexSessionSettings(voice))) finish("error", "provider_unavailable");
+      provider.socket.on("error", () => finish("error", "provider_unavailable"));
+      provider.socket.on("close", () => finish("error", "provider_unavailable"));
+      provider.socket.on("open", () => {
+        if (!ended && !sendProvider(provider.setup)) finish("error", "provider_unavailable");
       });
-      provider.on("message", (data, binary) => {
-        if (ended || binary) return;
-        const event = parseJson(data);
-        if (event?.type === "error") return finish("error", "provider_unavailable");
-        if (!ready) {
-          if (event?.type !== "session.updated") return;
-          ready = true;
-          clearTimeout(connectTimer);
-          sendEvent("ready", { sampleRate: SAMPLE_RATE, durationMs: Math.max(0, lease.deadlineMs - now()) });
-          return;
-        }
-        switch (event?.type) {
-          case "input_audio_buffer.speech_started":
-            userSpeaking = true;
-            responseId = null;
-            sendEvent("interrupted");
-            break;
-          case "input_audio_buffer.speech_stopped":
-            userSpeaking = false;
-            sendEvent("thinking");
-            break;
-          case "response.created":
-            if (!userSpeaking && typeof event.response?.id === "string") {
-              responseId = event.response.id;
-              sendEvent("response_started");
-            }
-            break;
-          case "response.output_audio.delta":
-            if (responseId && responseId === event.response_id && typeof event.delta === "string") {
-              const audio = Buffer.from(event.delta, "base64");
-              if (audio.length % 2 !== 0) return finish("error", "provider_unavailable");
-              if (audio.length > 0 && !checkedSend(client, audio, true)) finish("error", "disconnected");
-            }
-            break;
-          case "response.done":
-            if (responseId && responseId === event.response?.id) {
-              responseId = null;
-              if (event.response.status === "failed") finish("error", "provider_unavailable");
-              else sendEvent("response_done");
-            }
-            break;
+      provider.socket.on("message", (data) => {
+        if (ended) return;
+        try {
+          for (const event of provider.events(parseJson(data))) {
+            if (ended) break;
+            forwardProviderEvent(event);
+          }
+        } catch {
+          finish("error", "provider_unavailable");
         }
       });
     } catch {
       finish("error", "provider_unavailable");
+    }
+
+    function forwardProviderEvent(event) {
+      if (event.type === "error") return finish("error", "provider_unavailable");
+      if (!ready) {
+        if (event.type !== "ready") return;
+        ready = true;
+        clearTimeout(connectTimer);
+        sendEvent("ready", { sampleRate: SAMPLE_RATE, durationMs: Math.max(0, lease.deadlineMs - now()) });
+      } else if (event.type === "audio") {
+        if (event.pcm.length % 2 !== 0) return finish("error", "provider_unavailable");
+        if (event.pcm.length > 0 && !checkedSend(client, event.pcm, true)) finish("error", "disconnected");
+      } else if (event.type !== "ready") {
+        sendEvent(event.type);
+      }
     }
 
     function sendEvent(type, fields = {}) {
@@ -214,7 +197,7 @@ export function createGateway({
       clearTimeout(quotaTimer);
       clearTimeout(warningTimer);
       clearInterval(pingTimer);
-      provider?.terminate();
+      provider?.socket?.terminate();
       if (client.readyState === WebSocket.OPEN) {
         checkedSend(client, JSON.stringify({ type, code }));
         client.close(type === "error" ? 1011 : 1000);

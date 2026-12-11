@@ -3,8 +3,31 @@ import { getAppCheck } from "firebase-admin/app-check";
 import { getAuth } from "firebase-admin/auth";
 import { getFirestore } from "firebase-admin/firestore";
 import { createGateway } from "./gateway.js";
+import { openGeminiProvider } from "./gemini.js";
 import { createFirestoreQuota } from "./quota.js";
-import { openYandexConnection } from "./yandex.js";
+import { openYandexProvider } from "./yandex.js";
+
+function readProvider(env) {
+  const provider = env.EVA_LIVE_PROVIDER || "gemini";
+  switch (provider) {
+    case "gemini": {
+      const apiKey = env.GEMINI_API_KEY;
+      if (!apiKey) throw new Error("missing_gemini_api_key");
+      const model = env.GEMINI_LIVE_MODEL;
+      const voice = env.GEMINI_LIVE_VOICE;
+      return () => openGeminiProvider({ apiKey, model, voice });
+    }
+    case "yandex": {
+      const folder = env.YANDEX_FOLDER_ID;
+      const apiKey = env.YANDEX_API_KEY;
+      if (!folder || !apiKey) throw new Error("missing_yandex_credentials");
+      const voice = env.YANDEX_REALTIME_VOICE || "dasha";
+      return () => openYandexProvider({ folder, apiKey, voice });
+    }
+    default:
+      throw new Error("unsupported_live_provider");
+  }
+}
 
 function readConfig(env) {
   const enabled = env.EVA_LIVE_ENABLED === "true";
@@ -13,12 +36,9 @@ function readConfig(env) {
   if (!enabled) return { enabled, port };
 
   const projectId = env.FIREBASE_PROJECT_ID;
-  const folder = env.YANDEX_FOLDER_ID;
-  const apiKey = env.YANDEX_API_KEY;
-  const voice = env.YANDEX_REALTIME_VOICE || "dasha";
   const accounts = new Set((env.EVA_LIVE_PILOT_UIDS || "").split(",").map((uid) => uid.trim()).filter(Boolean));
   const poolDailyMinutes = Number(env.EVA_LIVE_POOL_DAILY_MINUTES);
-  if (!projectId || !folder || !apiKey || !accounts.size ||
+  if (!projectId || !accounts.size ||
       !Number.isSafeInteger(poolDailyMinutes) || poolDailyMinutes < 1 ||
       !Number.isSafeInteger(poolDailyMinutes * 60_000)) {
     throw new Error("incomplete_pilot_configuration");
@@ -28,9 +48,7 @@ function readConfig(env) {
     port,
     accounts,
     projectId,
-    folder,
-    apiKey,
-    voice,
+    openProvider: readProvider(env),
     poolDailyMs: poolDailyMinutes * 60_000,
     requireAppCheck: env.EVA_LIVE_REQUIRE_APP_CHECK === "true",
   };
@@ -50,8 +68,7 @@ function listen() {
   const app = enabled ? initializeApp({ projectId }) : undefined;
   const gateway = createGateway({
     enabled,
-    voice: configuration.voice,
-    openProvider: () => openYandexConnection(configuration),
+    openProvider: configuration.openProvider,
     quota: enabled ? createFirestoreQuota(getFirestore(app), { poolDailyMs }) : undefined,
     async authenticate(token, appCheckToken) {
       let auth;

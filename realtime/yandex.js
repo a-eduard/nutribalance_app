@@ -1,18 +1,10 @@
 import WebSocket from "ws";
+import { EVA_INSTRUCTIONS, SAMPLE_RATE } from "./settings.js";
 
-export const SAMPLE_RATE = 44_100;
-
-const INSTRUCTIONS =
-  "Ты Ева из приложения «Моя Ева». Веди доброжелательный живой разговор на русском. " +
-  "Отвечай кратко и просто, чтобы тебя было легко слушать. Помогай с повседневными привычками, " +
-  "самочувствием и питанием. Для медицинских вопросов давай общую информацию, не ставь диагноз " +
-  "и не назначай лечение. При признаках срочной опасности посоветуй сразу обратиться в местную экстренную службу. " +
-  "Не запрашивай пароли, платёжные данные и другие данные, не нужные для ответа.";
-
-export function openYandexConnection({ folder, apiKey }) {
+export function openYandexProvider({ folder, apiKey, voice }) {
   const url = new URL("wss://ai.api.cloud.yandex.net/v1/realtime/openai");
   url.searchParams.set("model", "gpt://" + folder + "/speech-realtime-deepseek-v4-flash");
-  return new WebSocket(url, {
+  const socket = new WebSocket(url, {
     headers: {
       Authorization: "Api-Key " + apiKey,
       "X-Data-Logging-Enabled": "false",
@@ -21,15 +13,16 @@ export function openYandexConnection({ folder, apiKey }) {
     maxPayload: 1024 * 1024,
     perMessageDeflate: false,
   });
+  return createYandexAdapter(socket, voice);
 }
 
-export function yandexSessionSettings(voice = "dasha") {
+function yandexSessionSettings(voice) {
   const format = { type: "audio/pcm", rate: SAMPLE_RATE };
   return {
     type: "session.update",
     session: {
       type: "realtime",
-      instructions: INSTRUCTIONS,
+      instructions: EVA_INSTRUCTIONS,
       output_modalities: ["audio"],
       audio: {
         input: {
@@ -38,6 +31,44 @@ export function yandexSessionSettings(voice = "dasha") {
         },
         output: { format, voice },
       },
+    },
+  };
+}
+
+export function createYandexAdapter(socket, voice = "dasha") {
+  let userSpeaking = false;
+  let responseId = null;
+  return {
+    socket,
+    setup: yandexSessionSettings(voice),
+    audioMessage: (audio) => ({ type: "input_audio_buffer.append", audio: audio.toString("base64") }),
+    events(event) {
+      switch (event?.type) {
+        case "session.updated":
+          return [{ type: "ready" }];
+        case "error":
+          return [{ type: "error" }];
+        case "input_audio_buffer.speech_started":
+          userSpeaking = true;
+          responseId = null;
+          return [{ type: "interrupted" }];
+        case "input_audio_buffer.speech_stopped":
+          userSpeaking = false;
+          return [{ type: "thinking" }];
+        case "response.created":
+          if (userSpeaking || typeof event.response?.id !== "string") return [];
+          responseId = event.response.id;
+          return [{ type: "response_started" }];
+        case "response.output_audio.delta":
+          if (!responseId || responseId !== event.response_id || typeof event.delta !== "string") return [];
+          return [{ type: "audio", pcm: Buffer.from(event.delta, "base64") }];
+        case "response.done":
+          if (!responseId || responseId !== event.response?.id) return [];
+          responseId = null;
+          return [{ type: event.response.status === "failed" ? "error" : "response_done" }];
+        default:
+          return [];
+      }
     },
   };
 }

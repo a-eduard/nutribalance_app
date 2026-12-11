@@ -3,6 +3,8 @@ import { once } from "node:events";
 import { test } from "node:test";
 import WebSocket, { WebSocketServer } from "ws";
 import { createGateway } from "./gateway.js";
+import { createGeminiAdapter } from "./gemini.js";
+import { createYandexAdapter } from "./yandex.js";
 
 function inbox(socket) {
   const queue = [];
@@ -16,7 +18,7 @@ function inbox(socket) {
   return () => queue.length ? Promise.resolve(queue.shift()) : new Promise((resolve) => waiting.push(resolve));
 }
 
-async function harness(t, { durationMs = 60_000, admissionError } = {}) {
+async function harness(t, { durationMs = 60_000, admissionError, provider = "yandex" } = {}) {
   const upstream = new WebSocketServer({ port: 0 });
   await once(upstream, "listening");
   let mock;
@@ -35,6 +37,10 @@ async function harness(t, { durationMs = 60_000, admissionError } = {}) {
         status = message.session;
         socket.send(JSON.stringify({ type: "session.updated" }));
       }
+      if (message.setup) {
+        status = message.setup;
+        socket.send(Buffer.from(JSON.stringify({ setupComplete: {} })));
+      }
       if (message.type === "input_audio_buffer.append") lastInput = message.audio;
     });
   });
@@ -51,7 +57,8 @@ async function harness(t, { durationMs = 60_000, admissionError } = {}) {
     },
     openProvider: () => {
       opened++;
-      return new WebSocket("ws://127.0.0.1:" + upstream.address().port);
+      const socket = new WebSocket("ws://127.0.0.1:" + upstream.address().port);
+      return provider === "gemini" ? createGeminiAdapter(socket) : createYandexAdapter(socket);
     },
     report: (event, fields) => reports.push({ event, fields }),
   });
@@ -170,4 +177,42 @@ test("busy and exhausted users fail before starting the provider", testOptions, 
     assert.equal(response.statusCode, status);
     assert.equal(h.opened, 0);
   }
+});
+
+test("Gemini setup, PCM duration, binary JSON, and interruption work over the Android protocol", testOptions, async (t) => {
+  const h = await harness(t, { provider: "gemini" });
+  const { socket, next } = h.connect("pilot");
+  const ready = await next();
+  assert.equal(ready.type, "ready");
+  assert.equal(ready.sampleRate, 44_100);
+  assert.equal((await h.upstreamMessage()).setup.model, "models/gemini-4-live");
+  assert.deepEqual(h.sessionConfig.generationConfig.responseModalities, ["AUDIO"]);
+
+  socket.send(Buffer.alloc(4_410 * 2));
+  const input = (await h.upstreamMessage()).realtimeInput.audio;
+  assert.equal(input.mimeType, "audio/pcm;rate=16000");
+  assert.equal(Buffer.from(input.data, "base64").length, 1_600 * 2);
+
+  const audio = (sample, frames = 2_400) => {
+    const pcm = Buffer.alloc(frames * 2);
+    for (let offset = 0; offset < pcm.length; offset += 2) pcm.writeInt16LE(sample, offset);
+    return { modelTurn: { parts: [{ inlineData: {
+      mimeType: "audio/pcm;rate=24000", data: pcm.toString("base64"),
+    } }] } };
+  };
+
+  h.fromProvider({ serverContent: audio(11, 1) });
+  assert.deepEqual(await next(), { type: "response_started" });
+  assert.equal((await next()).readInt16LE(0), 11);
+  h.fromProvider({ serverContent: { interrupted: true, ...audio(15) } });
+  assert.deepEqual(await next(), { type: "interrupted" });
+  h.fromProvider({ serverContent: audio(22) });
+  h.fromProvider({ serverContent: { turnComplete: true } });
+  h.fromProvider({ serverContent: { ...audio(33), turnComplete: true, interactionStatus: "IDLE" } });
+  assert.deepEqual(await next(), { type: "response_started" });
+  const reply = await next();
+  assert.equal(reply.length, 4_410 * 2);
+  assert.equal(reply.readInt16LE(0), 33);
+  assert.equal(reply.readInt16LE(reply.length - 2), 33);
+  assert.deepEqual(await next(), { type: "response_done" });
 });

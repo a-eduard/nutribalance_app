@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'care_routine_screen.dart';
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:file_picker/file_picker.dart';
@@ -672,6 +673,15 @@ class _AIChatScreenState extends State<AIChatScreen> {
           ],
         ),
         actions: [
+          if (_isCosmetologist)
+            IconButton(
+              tooltip: 'Календарь ухода',
+              icon: const Icon(PhosphorIconsLight.calendarCheck),
+              onPressed: () => Navigator.push(
+                context,
+                MaterialPageRoute(builder: (_) => const CareRoutineScreen()),
+              ),
+            ),
           if (!_isCosmetologist && !_isAnalyses) IconButton(
             tooltip: 'Список покупок',
             icon: const Icon(PhosphorIconsLight.shoppingBag),

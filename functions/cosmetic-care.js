@@ -72,8 +72,9 @@ function buildCareContext(shelf, messages, skin) {
   const latest = messages.slice(0, 10).reverse()
     .map(msg => ({ role: msg.role === "ai" ? "assistant" : "user", text: text(msg.text, 1250) }))
     .filter(msg => msg.text);
-  const olderAdvice = messages.slice(10).filter(msg => msg.role === "ai" && ADVICE.test(msg.text ?? ""))
-    .slice(0, 8).reverse().map(msg => text(msg.text, 1400));
+  // Заголовки, списки покупок и краткие ответы иногда не содержат слова «совет».
+  const olderAdvice = messages.slice(10).filter(msg => msg.role === "ai" && text(msg.text))
+    .slice(0, 10).reverse().map(msg => text(msg.text, 1400));
   return { products, latest, olderAdvice };
 }
 

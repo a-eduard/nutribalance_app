@@ -16,6 +16,13 @@ test("a recommendation stays visible after other messages", () => {
   assert.deepEqual(olderAdvice, [advice.text]);
 });
 
+test("an older shopping list is preserved even without an explicit advice keyword", () => {
+  const recent = Array.from({ length: 10 }, () => ({ role: "user", text: "Спасибо!" }));
+  const shoppingList = "Вот список: Orchid Calm Barrier и средство для очищения.";
+  const { olderAdvice } = buildCareContext(shelf, [...recent, { role: "ai", text: shoppingList }], null);
+  assert.deepEqual(olderAdvice, [shoppingList]);
+});
+
 test("unknown product IDs are removed and known IDs get the shelf title", () => {
   const { products } = buildCareContext(shelf, [advice], null);
   const plan = applyCareAssessments({

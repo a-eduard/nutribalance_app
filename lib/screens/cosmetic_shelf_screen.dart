@@ -12,6 +12,7 @@ import '../services/analytics_service.dart';
 import '../theme/eva_colors.dart';
 import '../widgets/eva_ui.dart';
 import 'ai_chat_screen.dart';
+import 'care_routine_screen.dart';
 import 'label_scanner_screen.dart';
 
 class CosmeticShelf {
@@ -165,6 +166,12 @@ class CosmeticShelfScreen extends StatelessWidget {
                       const SizedBox(height: 16),
                       if (items.isNotEmpty) ...[
                         EvaPrimaryButton(
+                          label: 'Календарь ухода',
+                          icon: PhosphorIconsLight.calendarCheck,
+                          onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const CareRoutineScreen())),
+                        ),
+                        const SizedBox(height: 10),
+                        EvaSecondaryButton(
                           label: 'Разобрать полку с Евой',
                           icon: PhosphorIconsLight.sparkle,
                           onPressed: () => _askEva(context, items),

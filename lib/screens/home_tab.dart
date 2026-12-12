@@ -8,6 +8,7 @@ import 'package:phosphor_flutter/phosphor_flutter.dart';
 import 'package:flutter/services.dart';
 import 'package:intl/intl.dart';
 
+import '../models/shopping_list_session.dart';
 import '../services/analytics_service.dart';
 import '../services/calculation_service.dart';
 import '../services/cycle_calculator.dart';
@@ -43,7 +44,7 @@ class _HomeTabState extends State<HomeTab> with AutomaticKeepAliveClientMixin, W
   String? _uid;
   Stream<DocumentSnapshot<Map<String, dynamic>>>? _userStream;
   Stream<DocumentSnapshot<Map<String, dynamic>>>? _mealsStream;
-  Stream<DocumentSnapshot<Map<String, dynamic>>>? _shoppingStream;
+  ShoppingListSession? _shopping;
   String? _mealsDocId;
 
   @override
@@ -58,7 +59,7 @@ class _HomeTabState extends State<HomeTab> with AutomaticKeepAliveClientMixin, W
     if (_uid != null) {
       final userRef = FirebaseFirestore.instance.collection('users').doc(_uid);
       _userStream = userRef.snapshots();
-      _shoppingStream = userRef.collection('shopping_list').doc('current').snapshots();
+      _shopping = DatabaseService().shoppingListSession(_uid!);
       _ensureMealsStream();
     }
   }
@@ -364,11 +365,10 @@ class _HomeTabState extends State<HomeTab> with AutomaticKeepAliveClientMixin, W
               ),
               _LabeledAction(label: 'Чаты', child: _InboxButton(uid: _uid)),
               const SizedBox(width: 10),
-              _LabeledAction(label: 'Покупки', child: StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
-                stream: _shoppingStream,
-                builder: (context, snap) {
-                  final List<dynamic> cats = snap.data?.data()?['categories'] is List ? snap.data!.data()!['categories'] : const [];
-                  final bool hasItems = cats.any((c) => c is Map && (c['items'] is List) && (c['items'] as List).isNotEmpty);
+              _LabeledAction(label: 'Покупки', child: ListenableBuilder(
+                listenable: _shopping ?? const AlwaysStoppedAnimation<int>(0),
+                builder: (context, _) {
+                  final hasItems = (_shopping?.itemCount ?? 0) > 0;
                   return Stack(
                     clipBehavior: Clip.none,
                     children: [
@@ -381,10 +381,13 @@ class _HomeTabState extends State<HomeTab> with AutomaticKeepAliveClientMixin, W
                         Positioned(
                           right: 2,
                           top: 2,
-                          child: Container(
-                            width: 11,
-                            height: 11,
-                            decoration: BoxDecoration(color: theme.colorScheme.primary, shape: BoxShape.circle, border: Border.all(color: theme.colorScheme.surface, width: 2)),
+                          child: Semantics(
+                            label: 'В списке есть продукты',
+                            child: Container(
+                              width: 11,
+                              height: 11,
+                              decoration: BoxDecoration(color: theme.colorScheme.primary, shape: BoxShape.circle, border: Border.all(color: theme.colorScheme.surface, width: 2)),
+                            ),
                           ),
                         ),
                     ],

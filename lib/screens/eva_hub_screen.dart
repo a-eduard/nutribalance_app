@@ -4,7 +4,6 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 import 'package:phosphor_flutter/phosphor_flutter.dart';
 
-import '../models/shopping_categories.dart';
 import '../services/analytics_service.dart';
 import '../services/database_service.dart';
 import '../services/eva_live_voice_service.dart';
@@ -538,24 +537,21 @@ class _Shortcut extends StatelessWidget {
   }
 }
 
-class _ShoppingCount extends StatefulWidget {
+class _ShoppingCount extends StatelessWidget {
   const _ShoppingCount({super.key, required this.uid});
   final String uid;
-  @override
-  State<_ShoppingCount> createState() => _ShoppingCountState();
-}
 
-class _ShoppingCountState extends State<_ShoppingCount> {
-  late final _count = DatabaseService()
-      .watchShoppingCategories(widget.uid)
-      .map((raw) => shoppingCategories(raw).expand(shoppingItems).length)
-      .distinct();
   @override
-  Widget build(BuildContext context) => StreamBuilder<int>(
-    stream: _count,
-    builder: (_, snap) =>
-        Text(snap.hasData ? 'В списке · ${snap.data}' : 'Открыть'),
-  );
+  Widget build(BuildContext context) {
+    final session = DatabaseService().shoppingListSession(uid);
+    return ListenableBuilder(
+      listenable: session,
+      builder: (_, _) {
+        final count = session.itemCount;
+        return Text(count == null ? 'Открыть' : 'В списке · $count');
+      },
+    );
+  }
 }
 
 class _SavedNote extends StatefulWidget {

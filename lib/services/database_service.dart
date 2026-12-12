@@ -952,24 +952,29 @@ $harmonyContextText$healthContext
       }).toList();
       parsedCategories.add({'name': cat['name'] ?? 'Категория', 'items': parsedItems});
     }
-    _db.collection('users').doc(user.uid).collection('shopping_list').doc('current').set({'categories': parsedCategories, 'updatedAt': FieldValue.serverTimestamp()}).catchError((e) => debugPrint("saveShoppingList: $e"));
+    final session = shoppingListSession(user.uid);
+    await _ensureShoppingLoaded(session, user.uid);
+    unawaited(session.save(shoppingCategories(parsedCategories)));
   }
 
-  /// Читает список покупок сначала из локального кэша (мгновенно и офлайн),
-  /// затем с сервера. Раньше здесь были транзакции Firestore — они требуют
-  /// живого соединения и падали/висели при VPN или слабой сети.
-  Future<ShoppingCategories> _readShoppingCategories(DocumentReference<Map<String, dynamic>> docRef) async {
-    DocumentSnapshot<Map<String, dynamic>>? snap;
-    try {
-      snap = await docRef.get(const GetOptions(source: Source.cache));
-    } catch (_) {
-      snap = null;
+  Future<void> _ensureShoppingLoaded(ShoppingListSession session, String uid) async {
+    if (session.categories == null && !session.loadFailed) {
+      final loaded = Completer<void>();
+      void onChange() {
+        if (!loaded.isCompleted && (session.loadFailed || session.categories != null)) {
+          loaded.complete();
+        }
+      }
+      session.addListener(onChange);
+      try {
+        await loaded.future.timeout(const Duration(seconds: 8));
+      } finally {
+        session.removeListener(onChange);
+      }
     }
-    if (snap == null || !snap.exists) {
-      // Не затираем существующую корзину пустым списком при таймауте.
-      snap = await docRef.get(const GetOptions(source: Source.server)).timeout(const Duration(seconds: 6));
+    if (_auth.currentUser?.uid != uid || session.categories == null || session.loadFailed) {
+      throw StateError('Shopping list unavailable');
     }
-    return shoppingCategories(snap.data()?['categories']);
   }
 
   DocumentReference<Map<String, dynamic>>? _shoppingDoc() {
@@ -989,9 +994,12 @@ $harmonyContextText$healthContext
     if (active?.uid == uid) return active!.cart;
     active?.cart.dispose();
 
+    final writes = ShoppingWriteQueue(
+      (categories) => _writeShoppingCategories(uid, categories),
+    );
     final cart = ShoppingListSession(
-      watch: () => watchShoppingCategories(uid),
-      save: (categories) => writeShoppingCategories(uid, categories),
+      watch: () => _watchShoppingCategories(uid, writes),
+      save: writes.save,
     );
     _activeShoppingList = (uid: uid, cart: cart);
     _shoppingAuthChanges ??= _auth.authStateChanges().listen((user) {
@@ -1006,7 +1014,7 @@ $harmonyContextText$healthContext
     return cart;
   }
 
-  Stream<Object?> watchShoppingCategories(String uid) async* {
+  Stream<Object?> _watchShoppingCategories(String uid, ShoppingWriteQueue writes) async* {
     final docRef = _shoppingDoc();
     if (docRef == null || _auth.currentUser?.uid != uid) {
       throw StateError('Account changed');
@@ -1025,21 +1033,30 @@ $harmonyContextText$healthContext
     yield* docRef
         .snapshots(includeMetadataChanges: true)
         .where((doc) => doc.exists || !doc.metadata.isFromCache)
-        .map((doc) => doc.data()?['categories']);
+        .map((doc) {
+          final categories = doc.data()?['categories'];
+          if (doc.metadata.hasPendingWrites) writes.onPendingSnapshot(categories);
+          return categories;
+        });
   }
 
-  Future<void> writeShoppingCategories(String uid, ShoppingCategories categories) async {
+  Future<void> _writeShoppingCategories(String uid, ShoppingCategories categories) async {
     final docRef = _shoppingDoc();
     if (docRef == null || _auth.currentUser?.uid != uid) {
       throw StateError('Account changed');
     }
-    await docRef.set({'categories': categories, 'updatedAt': FieldValue.serverTimestamp()}, SetOptions(merge: true));
+    await docRef.set(
+      {'categories': categories, 'updatedAt': FieldValue.serverTimestamp()},
+      SetOptions(mergeFields: ['categories', 'updatedAt']),
+    );
   }
 
   Future<void> addIngredientsToShoppingList(List<dynamic> newItems) async {
-    final docRef = _shoppingDoc();
-    if (docRef == null) return;
-    final categories = await _readShoppingCategories(docRef);
+    final uid = _auth.currentUser?.uid;
+    if (uid == null) return;
+    final session = shoppingListSession(uid);
+    await _ensureShoppingLoaded(session, uid);
+    final categories = shoppingCategories(session.categories);
 
     for (var newItem in newItems) {
       if (newItem is! Map) continue;
@@ -1051,7 +1068,7 @@ $harmonyContextText$healthContext
       if (catIndex == -1) {
         categories.add({
           'name': catName,
-          'items': [
+          'items': <ShoppingRow>[
             {'name': itemName, 'amount': amount, 'isChecked': false}
           ]
         });
@@ -1062,8 +1079,7 @@ $harmonyContextText$healthContext
         }
       }
     }
-    docRef.set({'categories': categories, 'updatedAt': FieldValue.serverTimestamp()}, SetOptions(merge: true))
-        .catchError((_) => debugPrint("shopping_list write failed"));
+    unawaited(session.save(categories));
   }
 
   Future<void> saveDailySymptoms(DateTime date, Map<String, int> symptoms) async {

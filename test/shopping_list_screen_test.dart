@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter_application_1/models/shopping_categories.dart';
 import 'package:flutter_application_1/models/shopping_list_session.dart';
 import 'package:flutter_application_1/screens/shopping_list_screen.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -54,7 +55,10 @@ void main() {
     tester,
   ) async {
     await open(tester, initial);
+    final row = tester.getCenter(find.text('Ледяная слива'));
     await tester.tap(find.text('Лунная фасоль'));
+    await tester.pump();
+    expect(tester.getCenter(find.text('Ледяная слива')), row);
     await tester.tap(find.text('Ледяная слива'));
     source.add(writes.first);
     await tester.pump();
@@ -235,5 +239,71 @@ void main() {
     );
     expect(find.text('Свежие огурцы'), findsOneWidget);
     expect(find.text('Лунная фасоль'), findsNothing);
+  });
+
+  testWidgets(
+    'clear all is last in Firestore even with delayed acknowledgements and a cold restart',
+    (tester) async {
+      final queue = ShoppingWriteQueue((next) {
+        writes.add(next);
+        pending.add(Completer<void>());
+        return pending.last.future;
+      });
+      session = ShoppingListSession(
+        watch: () => source.stream,
+        save: queue.save,
+      );
+      await open(tester, initial);
+      expect(cart().itemCount, 3);
+      for (final name in ['Лунная фасоль', 'Ледяная слива', 'Звёздный рис']) {
+        await tester.tap(find.text(name));
+      }
+      await tester.pump();
+      await tester.tap(find.text('Очистить'));
+      await tester.pump();
+      expect(cart().itemCount, 0);
+      expect(writes, hasLength(1));
+      expect(find.text('Твой список пуст'), findsOneWidget);
+      expect(cart().saving, isTrue);
+
+      // Доступен только локальный кэш. Старые галочки не возвращают товары.
+      queue.onPendingSnapshot(initial);
+      await tester.pump();
+      expect(writes, hasLength(1));
+      for (var i = 0; i < 3; i++) {
+        final event = shoppingCategories(writes[i]);
+        queue.onPendingSnapshot(event);
+        source.add(event);
+        await tester.pump();
+        expect(cart().itemCount, 0);
+        expect(writes, hasLength(i + 2));
+      }
+      expect(writes.last, isEmpty);
+      for (final ack in pending.reversed) {
+        ack.complete();
+      }
+      await tester.pumpAndSettle();
+      expect(cart().saving, isFalse);
+      await tester.pumpWidget(const SizedBox.shrink());
+      session!.dispose();
+      session = null;
+      await open(tester, writes.last);
+      expect(cart().itemCount, 0);
+      expect(find.text('Твой список пуст'), findsOneWidget);
+      expect(find.byType(CircularProgressIndicator), findsNothing);
+    },
+  );
+
+  test('a rejected write cannot block a subsequent clear', () async {
+    final queue = ShoppingWriteQueue((next) {
+      writes.add(next);
+      if (next.isNotEmpty) throw StateError('rejected');
+      return Future.value();
+    });
+    final first = queue.save(shoppingCategories(initial));
+    final last = queue.save([]);
+    await expectLater(first, throwsStateError);
+    await last;
+    expect(writes.last, isEmpty);
   });
 }

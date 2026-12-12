@@ -29,6 +29,8 @@ class ShoppingListSession extends ChangeNotifier {
   bool _disposed = false;
 
   ShoppingCategories? get categories => _categories;
+  int? get itemCount => _categories?.expand(shoppingItems).length;
+  bool get saving => _writing;
   bool get loadFailed => _loadFailed;
   bool get saveFailed => _saveFailed;
 
@@ -74,7 +76,10 @@ class ShoppingListSession extends ChangeNotifier {
         _confirmed = next;
         _savedRevision = revision;
       }
-      if (revision == _revision) _writing = false;
+      if (revision == _revision) {
+        _writing = false;
+        notifyListeners();
+      }
     } catch (_) {
       if (_disposed || revision != _revision) return;
       _writing = false;
@@ -92,5 +97,58 @@ class ShoppingListSession extends ChangeNotifier {
     _categories = null;
     _confirmed = [];
     super.dispose();
+  }
+}
+
+/// FlutterFire обрабатывает set на Android в пуле потоков. Следующий вызов
+/// выпускаем только после записи предыдущего в локальную очередь Firestore.
+/// При отсутствии сети локальное событие приходит до ответа сервера.
+class ShoppingWriteQueue {
+  ShoppingWriteQueue(this._write);
+
+  final Future<void> Function(ShoppingCategories categories) _write;
+  Completer<void>? _accepted;
+  ShoppingCategories? _submitted;
+  Future<void> _tail = Future<void>.value();
+
+  Future<void> save(ShoppingCategories categories) {
+    final previous = _tail;
+    final accepted = Completer<void>();
+    _tail = accepted.future;
+    return previous.then((_) async {
+      _accepted = accepted;
+      _submitted = categories;
+      try {
+        await _write(categories);
+      } finally {
+        // Ответ сервера может прийти до снимка или после следующей записи.
+        if (identical(_accepted, accepted)) _advance();
+      }
+    });
+  }
+
+  void onPendingSnapshot(Object? raw) {
+    final expected = _submitted;
+    if (expected == null || raw is! List || raw.length != expected.length) {
+      return;
+    }
+    for (var i = 0; i < expected.length; i++) {
+      final actual = raw[i];
+      if (actual is! Map || actual['name'] != expected[i]['name']) return;
+      final rows = actual['items'];
+      final wanted = shoppingItems(expected[i]);
+      if (rows is! List || rows.length != wanted.length) return;
+      for (var j = 0; j < wanted.length; j++) {
+        final row = rows[j];
+        if (row is! Map || !mapEquals<Object?, Object?>(row, wanted[j])) return;
+      }
+    }
+    _advance();
+  }
+
+  void _advance() {
+    _submitted = null;
+    _accepted?.complete();
+    _accepted = null;
   }
 }

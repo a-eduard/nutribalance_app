@@ -75,15 +75,25 @@ export function createGateway({
       if (!response.destroyed) response.writeHead(status, { "Cache-Control": "no-store" }).end();
     };
     if (request.method === "GET" && request.url === "/health") return respond(204);
-    if (request.method !== "PUT" || request.url !== "/voice/note") return respond(404);
+    const reading = request.method === "GET";
+    if ((!reading && request.method !== "PUT") || request.url !== "/voice/note") return respond(404);
     if (!enabled || stopping || !notes || pendingNotes >= MAX_PENDING_CONNECTIONS) return respond(503);
     if (now() >= notes.endsAtMs) return respond(410);
-    if (!/^application\/json(?:\s*;|$)/i.test(request.headers["content-type"] ?? "")) return respond(415);
+    if (!reading && !/^application\/json(?:\s*;|$)/i.test(request.headers["content-type"] ?? "")) return respond(415);
     if (Number(request.headers["content-length"]) > MAX_NOTE_REQUEST_BYTES) return respond(413);
     pendingNotes++;
     try {
       const { uid, status } = await identify(request);
       if (!uid) return respond(status);
+      if (reading) {
+        const text = noteText(await notes.read(uid));
+        if (now() >= notes.endsAtMs) return respond(410);
+        if (!text) return respond(204);
+        return response.writeHead(200, {
+          "Cache-Control": "no-store",
+          "Content-Type": "application/json; charset=utf-8",
+        }).end(JSON.stringify({ text }));
+      }
       const chunks = [];
       let byteCount = 0;
       for await (const chunk of request.iterator({ destroyOnReturn: false })) {

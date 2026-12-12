@@ -247,7 +247,44 @@ class EvaLiveVoiceController extends ChangeNotifier {
     }
   }
 
-  Future<Map<String, String>> _credentials(User user) async {
+  static Future<String?> readLastNote(User user) async {
+    final endpoint = configuredEndpoint;
+    if (endpoint == null) throw StateError('Voice is disabled');
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 8);
+    try {
+      final headers = await _credentials(user);
+      if (FirebaseAuth.instance.currentUser?.uid != user.uid) {
+        throw StateError('Session changed');
+      }
+      final request = await client
+          .getUrl(endpoint.replace(scheme: 'https', path: '/voice/note'))
+          .timeout(const Duration(seconds: 8));
+      request.followRedirects = false;
+      headers.forEach(request.headers.set);
+      final response = await request.close().timeout(
+        const Duration(seconds: 8),
+      );
+      if (response.statusCode == 204) return null;
+      if (response.statusCode != 200) {
+        throw const HttpException('Note unavailable');
+      }
+      final data = jsonDecode(
+        await utf8.decoder
+            .bind(response)
+            .join()
+            .timeout(const Duration(seconds: 8)),
+      );
+      final note = normalizeEvaLiveVoiceNote(data['text']);
+      if (note == null || FirebaseAuth.instance.currentUser?.uid != user.uid) {
+        throw StateError('Note unavailable');
+      }
+      return note;
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  static Future<Map<String, String>> _credentials(User user) async {
     final token = await user.getIdToken().timeout(const Duration(seconds: 8));
     if (token == null) throw StateError('Missing ID token');
     final headers = <String, String>{'Authorization': 'Bearer $token'};
@@ -493,11 +530,21 @@ class EvaLiveVoiceController extends ChangeNotifier {
       (recipe?.ingredients.any(ingredientSelected) ?? false);
 
   bool get canOpenShoppingList =>
+      !checkingIngredients &&
+      !addingIngredients &&
       phase == EvaLiveVoicePhase.ended &&
       _ownsCallAccount &&
       (addedIngredients != null ||
           (recipe?.ingredients.any((item) => shoppingAmount(item) != null) ??
               false));
+
+  Future<void> refreshAfterShopping() async {
+    if (_disposed || !_ownsCallAccount || recipe == null) return;
+    addedIngredients = null;
+    keepAmounts = false;
+    _shoppingAmounts = null;
+    await retryShoppingLookup();
+  }
 
   Future<void> retryShoppingLookup() async {
     final shown = recipe;

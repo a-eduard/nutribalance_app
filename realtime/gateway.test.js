@@ -85,6 +85,11 @@ async function harness(t, {
 
   return {
     connect,
+    readNote(token) {
+      return fetch("http://127.0.0.1:" + gateway.server.address().port + "/voice/note", {
+        headers: token ? { Authorization: "Bearer " + token } : {},
+      });
+    },
     save(text, token = "pilot") {
       return fetch("http://127.0.0.1:" + gateway.server.address().port + "/voice/note", {
         method: "PUT",
@@ -373,4 +378,22 @@ test("recipe alone is available without either consent", testOptions, async t =>
   for (const status of ["not_allowed", "invalid_recipe"]) {
     assert.equal((await h.upstreamMessage()).toolResponse.functionResponses[0].response.status, status);
   }
+});
+
+test("hub reads the last saved note only for the authenticated caller", testOptions, async t => {
+  let stored;
+  const h = await harness(t, { notes: {
+    endsAtMs: Date.now() + 60_000,
+    read: async uid => { assert.equal(uid, "tester"); return stored; },
+    save: async (_, text) => { stored = text; },
+  } });
+  assert.equal((await h.readNote()).status, 401);
+  assert.equal((await h.readNote("other")).status, 403);
+  assert.equal((await h.readNote("pilot")).status, 204);
+  await h.save("Мой тестовый итог");
+  const response = await h.readNote("pilot");
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  assert.deepEqual(await response.json(), { text: stored });
+  assert.equal(h.opened, 0);
+  assert.equal(h.reports.length, 0);
 });

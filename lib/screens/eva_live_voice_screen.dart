@@ -8,9 +8,14 @@ import '../widgets/eva_ui.dart';
 import 'shopping_list_screen.dart';
 
 class EvaLiveVoiceScreen extends StatefulWidget {
-  const EvaLiveVoiceScreen({super.key, required this.endpoint});
+  const EvaLiveVoiceScreen({
+    super.key,
+    required this.endpoint,
+    this.showContext = false,
+  });
 
   final Uri endpoint;
+  final bool showContext;
 
   @override
   State<EvaLiveVoiceScreen> createState() => _EvaLiveVoiceScreenState();
@@ -253,6 +258,7 @@ class _EvaLiveVoiceScreenState extends State<EvaLiveVoiceScreen>
                           const SizedBox(height: 8),
                           if (!_useYandex) ...[
                             _ContextPicker(
+                              initiallyExpanded: widget.showContext,
                               selected: _topics,
                               onChange: (topic, enabled) => setState(() {
                                 if (enabled) {
@@ -380,7 +386,12 @@ class _EvaNoteEditorState extends State<_EvaNoteEditor> {
 }
 
 class _ContextPicker extends StatelessWidget {
-  const _ContextPicker({required this.selected, required this.onChange});
+  const _ContextPicker({
+    required this.selected,
+    required this.onChange,
+    required this.initiallyExpanded,
+  });
+  final bool initiallyExpanded;
   final Set<EvaCallTopic> selected;
   final void Function(EvaCallTopic, bool) onChange;
   static const labels = {
@@ -404,6 +415,7 @@ class _ContextPicker extends StatelessWidget {
         ? 'Источники не выбраны'
         : selected.map((topic) => labels[topic]!.$1).join(' · ');
     return ExpansionTile(
+      initiallyExpanded: initiallyExpanded,
       title: const Text('Что учитывать'),
       subtitle: Text(summary, style: Theme.of(context).textTheme.bodySmall),
       leading: const Icon(Icons.tune_rounded),
@@ -486,9 +498,14 @@ class _RecipePanel extends StatelessWidget {
               ),
             if (call.canOpenShoppingList && call.noteDraft == null)
               TextButton(
-                onPressed: () => Navigator.of(context).push(
-                  MaterialPageRoute(builder: (_) => const ShoppingListScreen()),
-                ),
+                onPressed: () async {
+                  await Navigator.of(context).push(
+                    MaterialPageRoute(
+                      builder: (_) => const ShoppingListScreen(),
+                    ),
+                  );
+                  if (context.mounted) await call.refreshAfterShopping();
+                },
                 child: const Text('Открыть список покупок'),
               ),
             TextButton(

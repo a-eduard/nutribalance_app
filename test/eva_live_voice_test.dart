@@ -21,7 +21,7 @@ void main() {
         ),
       ),
     );
-    expect(find.textContaining('Google Gemini'), findsOneWidget);
+    expect(find.textContaining('сервису ИИ'), findsOneWidget);
     final consent = find.byType(SwitchListTile);
     expect(tester.widget<SwitchListTile>(consent).value, isFalse);
     final guide = find.text('Инструкция');
@@ -30,7 +30,9 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Как позвонить Еве'), findsOneWidget);
     expect(find.textContaining('30 минут в месяц'), findsOneWidget);
-    expect(find.textContaining('эти запросы до 55 дней'), findsOneWidget);
+    expect(find.textContaining('до 55 дней'), findsWidgets);
+    expect(find.textContaining('Gemini'), findsNothing);
+    expect(find.textContaining('Google'), findsNothing);
     await tester.ensureVisible(find.text('Понятно'));
     await tester.tap(find.text('Понятно'));
     await tester.pumpAndSettle();
@@ -45,10 +47,10 @@ void main() {
     )) {
       expect(checkbox.value, isFalse);
     }
-    await tester.ensureVisible(find.text('Косметолог'));
-    await tester.tap(find.text('Косметолог'));
-    await tester.pumpAndSettle();
-    expect(tester.widget<SwitchListTile>(consent).value, isFalse);
+    final care = tester.widget<CheckboxListTile>(
+      find.widgetWithText(CheckboxListTile, 'Косметолог'),
+    );
+    expect(care.onChanged, isNull);
     await tester.ensureVisible(find.text('Подготовить итоги разговора'));
     await tester.tap(find.text('Подготовить итоги разговора'));
     await tester.pumpAndSettle();

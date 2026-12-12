@@ -21,6 +21,7 @@ class _AdminStatsScreenState extends State<AdminStatsScreen> {
   Map<String, dynamic>? _data;
   String? _error;
   bool _loading = true;
+  Future<Map<String, dynamic>?>? _voiceStats;
 
   static const Map<String, String> _productNames = {
     'eva_sub_1_month': 'Месяц',
@@ -44,6 +45,7 @@ class _AdminStatsScreenState extends State<AdminStatsScreen> {
     setState(() {
       _loading = _data == null;
       _error = null;
+      _voiceStats = _loadVoiceStats();
     });
     try {
       final result = await FirebaseFunctions.instance
@@ -124,6 +126,8 @@ class _AdminStatsScreenState extends State<AdminStatsScreen> {
                         _buildPurchases(theme),
                         const SizedBox(height: 16),
                         _buildAiCosts(theme),
+                        const SizedBox(height: 16),
+                        _buildVoiceStats(theme),
                         const SizedBox(height: 16),
                         _buildPremiumUsers(theme),
                         const SizedBox(height: 16),
@@ -374,6 +378,70 @@ class _AdminStatsScreenState extends State<AdminStatsScreen> {
             ),
         ],
       ),
+    );
+  }
+
+  Future<Map<String, dynamic>?> _loadVoiceStats() async {
+    try {
+      final result = await FirebaseFunctions.instance
+          .httpsCallable('adminVoiceStats', options: HttpsCallableOptions(timeout: const Duration(seconds: 30)))
+          .call();
+      final raw = result.data;
+      return raw is Map ? Map<String, dynamic>.from(raw) : null;
+    } catch (_) {
+      // Статистика приложения остаётся доступной при сбое журнала звонков.
+      return null;
+    }
+  }
+
+  Map<String, dynamic>? _statsPeriod(Object? raw) =>
+      raw is Map ? Map<String, dynamic>.from(raw) : null;
+
+  String _duration(int? ms) {
+    if (ms == null) return '—';
+    final seconds = Duration(milliseconds: ms).inSeconds;
+    return '${seconds ~/ 60} мин ${seconds % 60} с';
+  }
+
+  Widget _buildVoiceStats(ThemeData theme) {
+    return FutureBuilder<Map<String, dynamic>?>(
+      future: _voiceStats,
+      builder: (context, snap) {
+        final data = snap.data;
+        final week = _statsPeriod(data?['week']);
+        final month = _statsPeriod(data?['month']);
+        final today = _statsPeriod(data?['today']);
+        return EvaCard(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const EvaOverline('Звонки Еве'),
+              const SizedBox(height: 12),
+              if (snap.connectionState != ConnectionState.done && data == null)
+                const LinearProgressIndicator()
+              else if (week == null || month == null || today == null)
+                Text('Статистика звонков пока недоступна.', style: theme.textTheme.bodySmall)
+              else ...[
+                Row(
+                  children: [
+                    Expanded(child: _kv(theme, _fmt(_n(today, 'calls')), 'сегодня')),
+                    Expanded(child: _kv(theme, _fmt(_n(week, 'calls')), 'за 7 дней')),
+                    Expanded(child: _kv(theme, _fmt(_n(month, 'calls')), 'за 30 дней')),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                Text('За 30 дней · ${_duration(_n(month, 'durationMs'))} соединения'),
+                Text(
+                  'Микрофон · ${_duration(_n(month, 'inputAudioMs'))}   Ответы Евы · ${_duration(_n(month, 'outputAudioMs'))}',
+                  style: theme.textTheme.bodySmall,
+                ),
+                if (data?['partial'] == true)
+                  Text('Показана часть журнала звонков.', style: theme.textTheme.bodySmall),
+              ],
+            ],
+          ),
+        );
+      },
     );
   }
 

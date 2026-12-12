@@ -19,16 +19,20 @@ const { onCall, HttpsError } = require("firebase-functions/v2/https");
 const { onDocumentCreated, onDocumentWritten } = require("firebase-functions/v2/firestore");
 const { defineString } = require("firebase-functions/params");
 const auth = require("firebase-functions/v1/auth");
+const { runWith } = require("firebase-functions/v1");
 // ВАЖНО: firebase-admin v14 больше не поддерживает старый API admin.firestore()/admin.messaging().
 // Из-за этого в прошлой версии функций пуши о новых сообщениях НЕ отправлялись вообще
 // (TypeError молча перехватывался), а очистка данных при удалении аккаунта падала.
-const { initializeApp } = require("firebase-admin/app");
+const { applicationDefault, getApp, initializeApp } = require("firebase-admin/app");
 const { getFirestore, FieldValue, FieldPath, Timestamp } = require("firebase-admin/firestore");
 const { getMessaging } = require("firebase-admin/messaging");
 const { getStorage } = require("firebase-admin/storage");
 const { GoogleGenerativeAI } = require("@google/generative-ai");
 const { createPayments } = require("./rustore-payments");
 const { applyCareAssessments, buildCareContext } = require("./cosmetic-care");
+const { createWelcomeDelivery } = require("./welcome-delivery");
+
+const { readVoiceStats } = require("./voice-stats");
 
 initializeApp();
 
@@ -433,52 +437,20 @@ const WELCOME_TEXT = `Здравствуйте! 👋 Добро пожалова
 💙 ВКонтакте: https://vk.ru/myeva_app
 ✈️ Telegram: https://t.me/myeva_app`;
 
-/**
- * Срабатывает один раз при создании аккаунта. Кладёт сообщение от аккаунта поддержки
- * в обычный чат с поддержкой; счётчик непрочитанных и пуш делает onNewChatMessage.
- * Фиксированный ID сообщения — повторный запуск не создаст дубль.
- */
-/** Кладёт приветствие от службы заботы в чат с поддержкой (идемпотентно). */
-async function createWelcomeMessage(uid) {
-  const u = await db.collection("users").doc(uid).get();
-  if (u.exists && u.data().appRole === "partner") return; // партнёру приветствие для девушек не шлём
-  const chatId = [uid, SUPPORT_ADMIN_UID].sort().join("_");
-  const msgRef = db.collection("chats").doc(chatId).collection("messages").doc("welcome_v1");
-  try {
-    await msgRef.create({
-      senderId: SUPPORT_ADMIN_UID,
-      receiverId: uid,
-      text: WELCOME_TEXT,
-      type: "text",
-      timestamp: FieldValue.serverTimestamp(),
-      clientTs: Timestamp.now(),
-      v: 2,
-      via: "welcome",
-    });
-  } catch (e) {
-    if (e.code === 6) return; // уже отправлено
-    throw e;
-  }
-}
+const welcomeDelivery = createWelcomeDelivery({
+  db, supportUid: SUPPORT_ADMIN_UID, text: WELCOME_TEXT, FieldValue, Timestamp,
+});
 
-const WELCOME_DELAY_MS = 30 * 60 * 1000;
+// При создании Auth-аккаунта ещё неизвестна роль. Сообщение появится,
+// когда готов обычный профиль и пользователю уже доступен чат с поддержкой.
+exports.sendWelcomeMessage = runWith({ failurePolicy: true }).auth.user().onCreate(async (user) => {
+  await welcomeDelivery.onRegistration(user?.uid);
+});
 
-/**
- * При регистрации ставим приветствие в очередь: оно придёт через 30 минут,
- * когда пользователь уже прошёл анкету и познакомился с Евой
- * (раньше приходило сразу и перебивало онбординг). Отправляет processWelcomeQueue.
- */
-exports.sendWelcomeMessage = auth.user().onCreate(async (user) => {
-  const uid = user && user.uid;
-  if (!uid || uid === SUPPORT_ADMIN_UID) return;
-  try {
-    await db.collection("welcome_queue").doc(uid).set({
-      dueAt: Timestamp.fromMillis(Date.now() + WELCOME_DELAY_MS),
-      createdAt: FieldValue.serverTimestamp(),
-    });
-  } catch (e) {
-    console.error("[sendWelcomeMessage] queue failed", e.code || "", e.message || "");
-  }
+exports.sendWelcomeOnProfileReady = onDocumentWritten({ document: "users/{uid}", retry: true }, async (event) => {
+  const before = event.data?.before.data();
+  const after = event.data?.after.data();
+  await welcomeDelivery.onProfileChanged(event.params.uid, before, after);
 });
 
 // ==========================================
@@ -1165,6 +1137,25 @@ exports.adminStats = onCall({ timeoutSeconds: 120, memory: "512MiB", maxInstance
   return { ...stats, history };
 });
 
+exports.adminVoiceStats = onCall({
+  timeoutSeconds: 30, memory: "256MiB", maxInstances: 2,
+}, async (request) => {
+  requireAuth(request);
+  if (!canSeeStats(request)) throw new HttpsError("permission-denied", "Нет доступа к статистике.");
+  try {
+    const project = getApp().options.projectId || process.env.GCLOUD_PROJECT;
+    const credential = applicationDefault();
+    return await readVoiceStats({
+      project,
+      view: process.env.EVA_VOICE_LOG_VIEW,
+      getAccessToken: async () => (await credential.getAccessToken()).access_token,
+    });
+  } catch (error) {
+    console.warn("[adminVoiceStats] usage unavailable", error.status ?? error.name);
+    throw new HttpsError("unavailable", "Не удалось получить статистику звонков.");
+  }
+});
+
 /** Каждый день в 23:55 по Москве сохраняем снимок — из них строится график активности. */
 exports.dailyStatsSnapshot = onSchedule({ schedule: "55 23 * * *", timeZone: "Europe/Moscow", timeoutSeconds: 300, memory: "512MiB" }, async () => {
   const stats = await computeStats();
@@ -1178,8 +1169,7 @@ exports.dailyStatsSnapshot = onSchedule({ schedule: "55 23 * * *", timeZone: "Eu
 //   персональное первое сообщение (имя, цель, фаза цикла) с кнопками-ответами.
 // • evaNudge — если за ~сутки после анкеты пользователь так и не написал Еве,
 //   Ева пишет ещё раз и присылает пуш (днём по Москве, один раз).
-// • processWelcomeQueue — приветствие от службы заботы приходит через 30 минут
-//   после регистрации, а не в момент регистрации (см. sendWelcomeMessage).
+// • processWelcomeQueue — подбирает незавершённые доставки приветствия и прежнюю очередь.
 
 const EVA_CHAT = "ai_chats_dietitian";
 const PHASE_NAMES = {
@@ -1380,13 +1370,10 @@ exports.evaNudge = onSchedule({ schedule: "20 * * * *", timeZone: "Europe/Moscow
 exports.processWelcomeQueue = onSchedule({ schedule: "every 5 minutes", timeoutSeconds: 120, memory: "256MiB" }, async () => {
   const due = await db.collection("welcome_queue").where("dueAt", "<=", Timestamp.now()).limit(100).get();
   for (const q of due.docs) {
-    const uid = q.id;
     try {
-      const user = await db.collection("users").doc(uid).get();
-      if (user.exists) await createWelcomeMessage(uid);
-      await q.ref.delete();
-    } catch (e) {
-      console.error("[processWelcomeQueue]", uid, e && e.message);
+      await welcomeDelivery.deliver(q.id);
+    } catch (error) {
+      console.error("[processWelcomeQueue] delivery failed", error?.code || "unknown");
     }
   }
 });

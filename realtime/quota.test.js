@@ -123,3 +123,41 @@ test("only the configured owner can keep calling after all budgets run out", asy
   time = 4000000;
   assert.deepEqual(await quota.reserve("owner"), { code: "pilot_closed" });
 });
+
+test("Pro has five minutes per connection and thirty minutes per UTC calendar month", async () => {
+  const start = Date.UTC(2026, 11, 12);
+  let time = start;
+  const quota = createFirestoreQuota(fakeFirestore(), {
+    poolDailyMs: 120 * 60_000, pilotTotalMs: 120 * 60_000,
+    pilotEndsAtMs: Date.UTC(2027, 1, 1), now: () => time,
+  });
+  const pro = { proUntilMs: Date.UTC(2027, 0, 5), extendedSession: true };
+  for (let call = 0; call < 6; call++) {
+    const reservation = await quota.reserve("paid", pro);
+    assert.equal(reservation.unlimited, false);
+    assert.equal(reservation.durationMs, 300_000);
+    time += reservation.durationMs;
+    await reservation.release();
+  }
+  time = start + 86_400_000;
+  assert.deepEqual(await quota.reserve("paid", pro), { code: "quota" });
+  time = Date.UTC(2027, 0, 1);
+  assert.equal((await quota.reserve("paid", pro)).durationMs, 300_000);
+});
+
+test("Pro reservations respect shared limits and cannot outlast subscription expiration", async () => {
+  let time = 0;
+  const quota = createFirestoreQuota(fakeFirestore(), {
+    poolDailyMs: 6_000, pilotTotalMs: 10_000, pilotEndsAtMs: 1_000_000,
+    now: () => time,
+  });
+  const paid = { proUntilMs: 3_000 };
+  const last = await quota.reserve("paid", paid);
+  assert.equal(last.durationMs, 3_000);
+  time += last.durationMs;
+  await last.release();
+  assert.deepEqual(await quota.reserve("paid", paid), { code: "pro_required" });
+  const other = await quota.reserve("other", { proUntilMs: time + 60_000 });
+  assert.equal(other.durationMs, 3_000);
+  assert.deepEqual(await quota.reserve("third", { proUntilMs: time + 60_000 }), { code: "quota" });
+});

@@ -246,6 +246,13 @@ class _PaywallScreenState extends State<PaywallScreen> {
                       _feature(theme, Icons.auto_awesome_rounded, 'Ева без ограничений', 'Чат, калории по фото и рецепты каждый день'),
                       _feature(theme, Icons.face_retouching_natural_rounded, 'Ева-косметолог', 'Уход за кожей по фазе цикла и разбор составов'),
                       _feature(theme, Icons.graphic_eq_rounded, 'Голос Евы', 'Ева читает ответы вслух — тёплым живым голосом'),
+                      if (const bool.fromEnvironment('EVA_LIVE_PRO_AVAILABLE'))
+                        _feature(
+                          theme,
+                          Icons.call_outlined,
+                          'Звонки Еве',
+                          '30 минут в месяц, до 5 минут за разговор',
+                        ),
                       _feature(theme, Icons.qr_code_scanner_rounded, 'Сканер состава', 'Продукты и косметика: брать или нет'),
                       _feature(theme, Icons.local_florist_rounded, 'Курс «30 дней с Евой»', 'Привычки без диет — урок на 3 минуты в день'),
                       _feature(theme, Icons.description_outlined, 'Расшифровка анализов', 'PDF с результатами — простым языком'),

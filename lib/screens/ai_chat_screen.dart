@@ -26,8 +26,6 @@ import 'shopping_list_screen.dart';
 import '../services/analytics_service.dart';
 import '../services/review_prompt_service.dart';
 import '../services/eva_voice_service.dart';
-import '../services/eva_live_voice_service.dart';
-import 'eva_live_voice_screen.dart';
 import '../widgets/voice_recorder_sheet.dart';
 
 class AIChatScreen extends StatefulWidget {
@@ -73,7 +71,6 @@ class _AIChatScreenState extends State<AIChatScreen> {
   static const int _maxImages = 5;
 
   bool _isTyping = false;
-  bool _openingLiveVoice = false;
 
   /// Ждём персональное первое сообщение Евы от сервера.
   bool _waitingGreeting = false;
@@ -258,20 +255,6 @@ class _AIChatScreenState extends State<AIChatScreen> {
   // ---------------------------------------------------------------------------
   // Отправка
   // ---------------------------------------------------------------------------
-
-  Future<void> _openLiveVoice(Uri endpoint) async {
-    if (_openingLiveVoice) return;
-    _openingLiveVoice = true;
-    try {
-      await EvaVoiceService.instance.stopPlayback();
-      if (!mounted) return;
-      await Navigator.of(context).push<void>(
-        MaterialPageRoute(builder: (_) => EvaLiveVoiceScreen(endpoint: endpoint)),
-      );
-    } finally {
-      _openingLiveVoice = false;
-    }
-  }
 
   bool get _isCosmetologist => widget.botType == 'cosmetologist';
   bool get _isAnalyses => widget.botType == 'analyses';
@@ -661,9 +644,6 @@ class _AIChatScreenState extends State<AIChatScreen> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final voiceEndpoint = widget.botType == 'dietitian'
-        ? EvaLiveVoiceController.configuredEndpoint
-        : null;
 
     return Scaffold(
       appBar: AppBar(
@@ -693,12 +673,6 @@ class _AIChatScreenState extends State<AIChatScreen> {
           ],
         ),
         actions: [
-          if (voiceEndpoint != null)
-            IconButton(
-              tooltip: 'Позвонить Еве',
-              icon: const Icon(Icons.call_outlined),
-              onPressed: () => _openLiveVoice(voiceEndpoint),
-            ),
           if (_isCosmetologist)
             IconButton(
               tooltip: 'Календарь ухода',

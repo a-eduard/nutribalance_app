@@ -300,6 +300,7 @@ class EvaLiveVoiceController extends ChangeNotifier {
 
   static String _handshakeMessage(int? status) => switch (status) {
     401 => 'Войдите в аккаунт ещё раз.',
+    402 => 'Для звонков Еве нужна действующая подписка Premium.',
     403 => 'Голосовой режим пока недоступен для этого аккаунта.',
     410 => 'Закрытый пилот завершён.',
     409 => 'У вас уже открыт разговор с Евой.',

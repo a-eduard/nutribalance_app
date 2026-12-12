@@ -66,7 +66,8 @@ export function createGateway({
     const bearer = request.headers.authorization?.match(/^Bearer ([A-Za-z0-9._-]{1,8192})$/);
     if (!bearer) return { status: 401, reason: "Unauthorized" };
     const result = await authenticate(bearer[1], request.headers["x-firebase-appcheck"]);
-    if (result?.uid) return { uid: result.uid };
+    if (result?.uid) return { uid: result.uid, proUntilMs: result.proUntilMs };
+    if (result?.proRequired) return { status: 402, reason: "Payment Required" };
     return result?.denied ? { status: 403, reason: "Forbidden" } : { status: 401, reason: "Unauthorized" };
   }
 
@@ -131,9 +132,13 @@ export function createGateway({
         return rejectUpgrade(socket, result.status, result.reason);
       }
       const options = callToolsOptions(request.headers);
-      lease = await quota.reserve(result.uid, { extendedSession: options.toolsEnabled });
+      lease = await quota.reserve(result.uid, {
+        extendedSession: options.toolsEnabled,
+        proUntilMs: result.proUntilMs,
+      });
       if (socket.destroyed || stopping) return;
       if (lease.code === "busy") return rejectUpgrade(socket, 409, "Conflict");
+      if (lease.code === "pro_required") return rejectUpgrade(socket, 402, "Payment Required");
       if (lease.code === "quota") return rejectUpgrade(socket, 429, "Too Many Requests");
       if (lease.code === "pilot_closed") return rejectUpgrade(socket, 410, "Gone");
       peers.handleUpgrade(request, socket, head, (client) => {

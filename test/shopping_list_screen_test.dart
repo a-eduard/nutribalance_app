@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter_application_1/models/shopping_list_session.dart';
 import 'package:flutter_application_1/screens/shopping_list_screen.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -19,26 +20,31 @@ void main() {
   late StreamController<Object?> source;
   late List<List<Map<String, dynamic>>> writes;
   late List<Completer<void>> pending;
+  ShoppingListSession? session;
+
+  ShoppingListSession cart() => session ??= ShoppingListSession(
+    watch: () => source.stream,
+    save: (categories) {
+      writes.add(categories);
+      pending.add(Completer<void>());
+      return pending.last.future;
+    },
+  );
 
   setUp(() {
     source = StreamController.broadcast(sync: true);
     writes = [];
     pending = [];
+    session = null;
   });
-  tearDown(() => source.close());
+  tearDown(() {
+    session?.dispose();
+    return source.close();
+  });
 
   Future<void> open(WidgetTester tester, Object? data) async {
     await tester.pumpWidget(
-      MaterialApp(
-        home: ShoppingListView(
-          watch: () => source.stream,
-          save: (categories) {
-            writes.add(categories);
-            pending.add(Completer<void>());
-            return pending.last.future;
-          },
-        ),
-      ),
+      MaterialApp(home: ShoppingListView(session: cart())),
     );
     source.add(data);
     await tester.pumpAndSettle();
@@ -137,12 +143,7 @@ void main() {
     tester,
   ) async {
     await tester.pumpWidget(
-      MaterialApp(
-        home: ShoppingListView(
-          watch: () => source.stream,
-          save: (categories) async => writes.add(categories),
-        ),
-      ),
+      MaterialApp(home: ShoppingListView(session: cart())),
     );
     await tester.pump(const Duration(seconds: 9));
     expect(find.text('Повторить'), findsOneWidget);
@@ -177,5 +178,62 @@ void main() {
     source.add(initial);
     await tester.pumpAndSettle();
     expect(find.text('Звёздный рис'), findsOneWidget);
+  });
+  testWidgets('reopening shows the partial clear before another snapshot', (
+    tester,
+  ) async {
+    Widget openCart() => MaterialApp(home: ShoppingListView(session: cart()));
+    await tester.pumpWidget(openCart());
+    source.add(initial);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Лунная фасоль'));
+    await tester.pump();
+    await tester.tap(find.text('Очистить'));
+    await tester.pumpWidget(const SizedBox());
+    // SDK and server have not responded since the user tapped "Clear".
+    await tester.pumpWidget(openCart());
+    expect(find.text('Лунная фасоль'), findsNothing);
+    expect(find.text('Ледяная слива'), findsOneWidget);
+    expect(find.byType(CircularProgressIndicator), findsNothing);
+  });
+
+  testWidgets('write failure rolls back while the list is closed', (
+    tester,
+  ) async {
+    await open(tester, initial);
+    await tester.tap(find.text('Лунная фасоль'));
+    await tester.pump();
+    await tester.tap(find.text('Очистить'));
+    await tester.pumpWidget(const SizedBox());
+    pending.first.complete();
+    pending.last.completeError(
+      StateError('rejected while the list was closed'),
+    );
+    await tester.pump();
+    await tester.pumpWidget(
+      MaterialApp(home: ShoppingListView(session: cart())),
+    );
+    expect(find.text('Лунная фасоль'), findsOneWidget);
+    expect(find.textContaining('Не удалось сохранить'), findsOneWidget);
+    expect(find.byType(CircularProgressIndicator), findsNothing);
+  });
+
+  testWidgets('updates received while closed are visible on the first frame', (
+    tester,
+  ) async {
+    await open(tester, initial);
+    await tester.pumpWidget(const SizedBox());
+    source.add(const [
+      {
+        'items': [
+          {'name': 'Свежие огурцы'},
+        ],
+      },
+    ]);
+    await tester.pumpWidget(
+      MaterialApp(home: ShoppingListView(session: cart())),
+    );
+    expect(find.text('Свежие огурцы'), findsOneWidget);
+    expect(find.text('Лунная фасоль'), findsNothing);
   });
 }

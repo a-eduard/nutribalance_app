@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 
 const DAY_MS = 86_400_000;
+const PRO_MONTHLY_MS = 30 * 60_000;
 const LEASE_GRACE_MS = 15_000;
 
 export function createVoiceQuota(
@@ -14,7 +15,7 @@ export function createVoiceQuota(
   const pilot = "pilot-total";
 
   return {
-    async reserve(uid, { extendedSession = false } = {}) {
+    async reserve(uid, { extendedSession = false, proUntilMs } = {}) {
       const unlimited = Boolean(unlimitedUid) && uid === unlimitedUid;
       if (pilotEndsAtMs - now() < 1_000) return { code: "pilot_closed" };
       const account = createHash("sha256").update(uid).digest("hex");
@@ -25,11 +26,15 @@ export function createVoiceQuota(
         const started = now();
         const pilotRemainingMs = pilotEndsAtMs - started;
         if (pilotRemainingMs < 1_000) return { code: "pilot_closed" };
-        // Uses UTC, and charges a call to its start day even if midnight passes.
+        const proRemainingMs = proUntilMs === undefined ? Infinity : proUntilMs - started;
+        if (proRemainingMs < 1_000) return { code: "pro_required" };
+        // UTC; charge the call to the day and month in which it started.
         const day = Math.floor(started / DAY_MS);
-        const user = "user-" + day + "-" + account;
+        const userBudget = proUntilMs === undefined
+          ? ["user-" + day + "-" + account, userDailyMs]
+          : ["month-" + new Date(started).toISOString().slice(0, 7) + "-" + account, PRO_MONTHLY_MS];
         const pool = "pool-" + day;
-        const limits = unlimited ? [] : [[user, userDailyMs], [pool, poolDailyMs], [pilot, pilotTotalMs]];
+        const limits = unlimited ? [] : [userBudget, [pool, poolDailyMs], [pilot, pilotTotalMs]];
         const [active, ...budgets] = await transaction.read(lock, ...limits.map(([reference]) => reference));
         if ((active?.expiresAtMs ?? 0) > started) return { code: "busy" };
 
@@ -37,6 +42,7 @@ export function createVoiceQuota(
           // Older Android builds reject durations above five minutes.
           unlimited && extendedSession ? 600_000 : maxCallMs,
           pilotRemainingMs,
+          proRemainingMs,
           ...limits.map(([, maximum], index) => maximum - reservedTime(budgets[index])),
         );
         if (durationMs < 1_000) return { code: "quota" };

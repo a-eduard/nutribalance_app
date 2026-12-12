@@ -1,126 +1,53 @@
-import 'dart:async';
-
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import '../models/shopping_categories.dart';
+import '../models/shopping_list_session.dart';
 import '../services/database_service.dart';
 import '../theme/eva_colors.dart';
 import 'product_catalog_screen.dart';
 
-class ShoppingListScreen extends StatelessWidget {
+class ShoppingListScreen extends StatefulWidget {
   const ShoppingListScreen({super.key});
 
   @override
-  Widget build(BuildContext context) {
-    final uid = FirebaseAuth.instance.currentUser?.uid;
-    if (uid == null) {
-      return Scaffold(
-        appBar: AppBar(title: const Text('Мои покупки')),
-        body: const Center(
-          child: Text('Войдите в аккаунт, чтобы открыть покупки'),
-        ),
-      );
-    }
-    final db = DatabaseService();
-    return ShoppingListView(
-      key: ValueKey(uid),
-      watch: () => db.watchShoppingCategories(uid),
-      save: (categories) => db.writeShoppingCategories(uid, categories),
-    );
-  }
+  State<ShoppingListScreen> createState() => _ShoppingListScreenState();
 }
 
-class ShoppingListView extends StatefulWidget {
-  const ShoppingListView({super.key, required this.watch, required this.save});
-
-  final Stream<Object?> Function() watch;
-  final Future<void> Function(ShoppingCategories categories) save;
+class _ShoppingListScreenState extends State<ShoppingListScreen> {
+  late final _authChanges = FirebaseAuth.instance.authStateChanges();
+  late final _db = DatabaseService();
 
   @override
-  State<ShoppingListView> createState() => _ShoppingListViewState();
+  Widget build(BuildContext context) => StreamBuilder<User?>(
+    stream: _authChanges,
+    builder: (context, _) {
+      final uid = FirebaseAuth.instance.currentUser?.uid;
+      if (uid == null) {
+        return Scaffold(
+          appBar: AppBar(title: const Text('Мои покупки')),
+          body: const Center(
+            child: Text('Войдите в аккаунт, чтобы открыть покупки'),
+          ),
+        );
+      }
+      return ShoppingListView(
+        key: ValueKey(uid),
+        session: _db.shoppingListSession(uid),
+      );
+    },
+  );
 }
 
-class _ShoppingListViewState extends State<ShoppingListView> {
-  StreamSubscription<Object?>? _subscription;
-  Timer? _timer;
-  ShoppingCategories? _categories;
-  ShoppingCategories _confirmed = [];
-  bool _failed = false;
-  int _revision = 0;
-  int _savedRevision = 0;
-  bool _writing = false;
+class ShoppingListView extends StatelessWidget {
+  const ShoppingListView({super.key, required this.session});
 
-  @override
-  void initState() {
-    super.initState();
-    _subscribe();
-  }
-
-  void _subscribe() {
-    _subscription?.cancel();
-    _timer?.cancel();
-    _timer = Timer(const Duration(seconds: 8), _readFailed);
-    _subscription = widget.watch().listen((raw) {
-      _timer?.cancel();
-      if (!mounted || _writing) return;
-      try {
-        final next = shoppingCategories(raw);
-        setState(() {
-          _failed = false;
-          _categories = _confirmed = next;
-        });
-      } on FormatException {
-        _readFailed();
-      }
-    }, onError: (Object _) => _readFailed());
-  }
-
-  void _readFailed() {
-    _timer?.cancel();
-    if (mounted) setState(() => _failed = true);
-  }
-
-  @override
-  void dispose() {
-    _timer?.cancel();
-    _subscription?.cancel();
-    super.dispose();
-  }
-
-  // Все действия берут последнюю видимую версию. Firestore ставит записи в
-  // локальную очередь сразу. Промежуточные снимки не отменяют быстрые нажатия.
-  Future<void> _save(ShoppingCategories next) async {
-    final revision = ++_revision;
-    setState(() {
-      _categories = next;
-      _writing = true;
-    });
-    try {
-      await widget.save(next);
-      if (!mounted) return;
-      if (revision > _savedRevision) {
-        _confirmed = next;
-        _savedRevision = revision;
-      }
-      if (revision == _revision) _writing = false;
-    } catch (_) {
-      if (!mounted || revision != _revision) return;
-      setState(() {
-        _writing = false;
-        _categories = _confirmed;
-      });
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Не удалось сохранить изменения в корзине'),
-        ),
-      );
-    }
-  }
+  final ShoppingListSession session;
 
   void _toggle(int category, int index) {
-    final current = _categories!;
+    final current = session.categories;
+    if (current == null || session.loadFailed) return;
     if (category >= current.length ||
         index >= shoppingItems(current[category]).length) {
       return;
@@ -128,40 +55,52 @@ class _ShoppingListViewState extends State<ShoppingListView> {
     final next = shoppingCategories(current);
     final item = shoppingItems(next[category])[index];
     item['isChecked'] = item['isChecked'] != true;
-    _save(next);
+    session.save(next);
   }
 
   void _clear() {
-    final next = shoppingCategories(_categories);
+    final current = session.categories;
+    if (current == null || session.loadFailed) return;
+    final next = shoppingCategories(current);
     for (final category in next) {
       shoppingItems(category).removeWhere((item) => item['isChecked'] == true);
     }
     next.removeWhere((category) => shoppingItems(category).isEmpty);
-    _save(next);
+    session.save(next);
   }
 
-  Future<void> _openCatalog() async {
-    final before = shoppingProducts(_categories!);
+  Future<void> _openCatalog(BuildContext context) async {
+    final current = session.categories;
+    if (current == null || session.loadFailed) return;
+    final before = shoppingProducts(current);
     final selected = await Navigator.push<Map<String, String>>(
       context,
       MaterialPageRoute(builder: (_) => ProductCatalogScreen(existing: before)),
     );
-    if (!mounted ||
-        _failed ||
+    final latest = session.categories;
+    if (!context.mounted ||
+        latest == null ||
+        session.loadFailed ||
         selected == null ||
         setEquals(selected.keys.toSet(), before.keys.toSet())) {
       return;
     }
-    _save(applyCatalogSelection(_categories!, before, selected));
+    await session.save(applyCatalogSelection(latest, before, selected));
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: session,
+    builder: (context, _) => _buildListScreen(context),
+  );
+
+  Widget _buildListScreen(BuildContext context) {
     final theme = Theme.of(context);
-    final ready = !_failed && _categories != null;
+    final categories = session.categories;
+    final ready = !session.loadFailed && categories != null;
     final checked =
         ready &&
-        _categories!.any(
+        categories.any(
           (category) =>
               shoppingItems(category).any((item) => item['isChecked'] == true),
         );
@@ -195,7 +134,28 @@ class _ShoppingListViewState extends State<ShoppingListView> {
       ),
       body: Column(
         children: [
-          Expanded(child: _list(theme)),
+          if (session.saveFailed)
+            Semantics(
+              liveRegion: true,
+              child: const Padding(
+                padding: EdgeInsets.fromLTRB(24, 8, 24, 8),
+                child: Text('Не удалось сохранить изменения в корзине'),
+              ),
+            ),
+          if (session.loadFailed)
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 24),
+              child: Column(
+                children: [
+                  const Text('Не удалось загрузить список покупок'),
+                  TextButton(
+                    onPressed: session.reload,
+                    child: const Text('Повторить'),
+                  ),
+                ],
+              ),
+            ),
+          Expanded(child: _list(theme, categories)),
           Container(
             padding: const EdgeInsets.fromLTRB(28, 20, 28, 40),
             decoration: BoxDecoration(
@@ -215,7 +175,7 @@ class _ShoppingListViewState extends State<ShoppingListView> {
               width: double.infinity,
               height: 56,
               child: ElevatedButton.icon(
-                onPressed: ready ? _openCatalog : null,
+                onPressed: ready ? () => _openCatalog(context) : null,
                 style: ElevatedButton.styleFrom(
                   backgroundColor: theme.colorScheme.primary,
                   shadowColor: theme.colorScheme.primary.withValues(alpha: 0.3),
@@ -242,27 +202,11 @@ class _ShoppingListViewState extends State<ShoppingListView> {
     );
   }
 
-  Widget _list(ThemeData theme) {
-    if (_failed) {
-      return Center(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const Text('Не удалось загрузить список покупок'),
-            TextButton(
-              onPressed: () {
-                setState(() => _failed = false);
-                _subscribe();
-              },
-              child: const Text('Повторить'),
-            ),
-          ],
-        ),
-      );
-    }
-    final activeCategories = _categories;
+  Widget _list(ThemeData theme, ShoppingCategories? activeCategories) {
     if (activeCategories == null) {
-      return const Center(child: CircularProgressIndicator());
+      return session.loadFailed
+          ? const SizedBox.shrink()
+          : const Center(child: CircularProgressIndicator());
     }
     if (activeCategories.isEmpty) {
       return Center(
@@ -328,7 +272,9 @@ class _ShoppingListViewState extends State<ShoppingListView> {
                   itemName: item['name'] as String,
                   amount: item['amount']?.toString() ?? '',
                   checked: item['isChecked'] == true,
-                  onTap: () => _toggle(index, itemIndex),
+                  onTap: session.loadFailed
+                      ? null
+                      : () => _toggle(index, itemIndex),
                 ),
             ],
           ),
@@ -349,7 +295,7 @@ class _ShoppingItem extends StatelessWidget {
   final String itemName;
   final String amount;
   final bool checked;
-  final VoidCallback onTap;
+  final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {

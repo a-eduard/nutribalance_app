@@ -3,6 +3,7 @@ import { getAppCheck } from "firebase-admin/app-check";
 import { getAuth } from "firebase-admin/auth";
 import { getFirestore } from "firebase-admin/firestore";
 import { createGateway } from "./gateway.js";
+import { createVoiceAccess } from "./pro-access.js";
 import { openGeminiProvider } from "./gemini.js";
 import { createFirestoreQuota } from "./quota.js";
 import { createGcsQuota } from "./quota-gcs.js";
@@ -40,7 +41,8 @@ function readConfig(env) {
 
   const projectId = env.FIREBASE_PROJECT_ID;
   const accounts = new Set((env.EVA_LIVE_PILOT_UIDS || "").split(",").map((uid) => uid.trim()).filter(Boolean));
-  if (!projectId || !accounts.size) throw new Error("incomplete_pilot_configuration");
+  const proEnabled = env.EVA_LIVE_PRO_ENABLED === "true";
+  if (!projectId || (!accounts.size && !proEnabled)) throw new Error("incomplete_pilot_configuration");
   const unlimitedUid = env.EVA_LIVE_UNLIMITED_UID?.trim();
   if (unlimitedUid && !accounts.has(unlimitedUid)) throw new Error("invalid_unlimited_account");
   const pilotEnd = env.EVA_LIVE_PILOT_ENDS_AT;
@@ -51,6 +53,7 @@ function readConfig(env) {
     enabled,
     port,
     accounts,
+    proEnabled,
     unlimitedUid,
     projectId,
     quotaBucket: env.EVA_LIVE_PILOT_QUOTA_BUCKET,
@@ -81,9 +84,10 @@ function listen() {
   }
 
   const {
-    enabled, port, projectId, accounts, requireAppCheck, poolDailyMs, pilotTotalMs, pilotEndsAtMs, quotaBucket,
+    enabled, port, projectId, accounts, proEnabled, requireAppCheck, poolDailyMs, pilotTotalMs, pilotEndsAtMs, quotaBucket,
   } = configuration;
   const app = enabled ? initializeApp({ projectId }) : undefined;
+  const authorize = createVoiceAccess({ accounts, firestore: proEnabled ? getFirestore(app) : undefined });
   const limits = { poolDailyMs, pilotTotalMs, pilotEndsAtMs, unlimitedUid: configuration.unlimitedUid };
   let quota;
   let notes;
@@ -125,7 +129,7 @@ function listen() {
       } catch {
         return {};
       }
-      return accounts.has(auth.uid) ? { uid: auth.uid } : { denied: true };
+      return authorize(auth.uid);
     },
     report: (event, timing) => console.info(JSON.stringify({ event, ...timing })),
   });

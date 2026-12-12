@@ -20,6 +20,7 @@ function inbox(socket) {
 
 async function harness(t, {
   durationMs = 60_000, admissionError, provider = "yandex", deadlineCode, notes,
+  authenticate = async (token) => token === "pilot" ? { uid: "tester" } : { denied: true },
 } = {}) {
   const upstream = new WebSocketServer({ port: 0 });
   await once(upstream, "listening");
@@ -28,6 +29,7 @@ async function harness(t, {
   let releases = 0;
   let opened = 0;
   let status;
+  let reservation;
   let lastInput;
   const reports = [];
   upstream.on("connection", (socket) => {
@@ -50,14 +52,18 @@ async function harness(t, {
   const gateway = createGateway({
     enabled: true,
     notes,
-    authenticate: async (token) => token === "pilot" ? { uid: "tester" } : { denied: true },
+    authenticate,
     quota: {
-      reserve: async () => admissionError ? { code: admissionError } : ({
-        durationMs,
-        deadlineMs: Date.now() + durationMs,
-        deadlineCode,
-        release: async () => { releases++; },
-      }),
+      reserve: async (uid, options) => {
+        reservation = { uid, ...options };
+        if (admissionError) return { code: admissionError };
+        return {
+          durationMs,
+          deadlineMs: Date.now() + durationMs,
+          deadlineCode,
+          release: async () => { releases++; },
+        };
+      },
     },
     openProvider: (config) => {
       opened++;
@@ -98,6 +104,7 @@ async function harness(t, {
       });
     },
     get opened() { return opened; },
+    get reservation() { return reservation; },
     get releases() { return releases; },
     get sessionConfig() { return status; },
     get lastInput() { return lastInput; },
@@ -396,4 +403,22 @@ test("hub reads the last saved note only for the authenticated caller", testOpti
   assert.deepEqual(await response.json(), { text: stored });
   assert.equal(h.opened, 0);
   assert.equal(h.reports.length, 0);
+});
+
+test("the gateway denies callers without Pro and forwards the verified expiration to quota", testOptions, async (t) => {
+  const proUntilMs = Date.now() + 120_000;
+  const h = await harness(t, {
+    authenticate: async (token) => token === "paid" ? { uid: "tester", proUntilMs } : { proRequired: true },
+  });
+  const { socket: free } = h.connect("free");
+  const [, denied] = await once(free, "unexpected-response");
+  denied.resume();
+  assert.equal(denied.statusCode, 402);
+  assert.equal(h.reservation, undefined);
+  assert.equal(h.opened, 0);
+
+  const paid = h.connect("paid");
+  assert.equal((await paid.next()).type, "ready");
+  assert.equal(h.reservation.proUntilMs, proUntilMs);
+  assert.equal(h.opened, 1);
 });

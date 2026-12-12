@@ -1,6 +1,9 @@
 import 'dart:async';
 
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/material.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../services/eva_live_voice_service.dart';
 import '../theme/eva_colors.dart';
@@ -26,18 +29,31 @@ class _EvaLiveVoiceScreenState extends State<EvaLiveVoiceScreen>
   late final _call = EvaLiveVoiceController(widget.endpoint);
   bool _withNotes = false;
   final _topics = <EvaCallTopic>{};
+  late final _preferences = SharedPreferencesAsync();
+  StreamSubscription<User?>? _accountSubscription;
+  // A new call screen waits for the last selection to be saved by the previous one.
+  static Future<void> _topicWrites = Future<void>.value();
+  String? _topicOwner;
+  bool _loadingTopics = false;
+
+  String _topicsKey(String uid) => 'eva_voice_topics_v1_$uid';
   static const _useYandex =
       String.fromEnvironment(
         'EVA_LIVE_VOICE_PROVIDER',
         defaultValue: 'gemini',
       ) ==
       'yandex';
-  static const _provider = _useYandex ? 'Yandex AI Studio' : 'Google Gemini';
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    if (!_useYandex && Firebase.apps.isNotEmpty) {
+      _loadingTopics = true;
+      _accountSubscription = FirebaseAuth.instance.authStateChanges().listen(
+        _loadTopics,
+      );
+    }
   }
 
   @override
@@ -61,17 +77,76 @@ class _EvaLiveVoiceScreenState extends State<EvaLiveVoiceScreen>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    unawaited(_accountSubscription?.cancel());
     _call.dispose();
     super.dispose();
   }
 
-  void _startCall() {
-    final withNotes = _withNotes;
-    final topics = Set.of(_topics);
+  Future<void> _loadTopics(User? user) async {
+    if (!mounted) return;
+    final uid = user?.uid;
     setState(() {
-      _withNotes = false;
+      _topicOwner = uid;
       _topics.clear();
+      _withNotes = false;
+      _loadingTopics = uid != null;
     });
+    if (uid == null) return;
+    List<String> names;
+    try {
+      await _topicWrites;
+      names = await _preferences.getStringList(_topicsKey(uid)) ?? const [];
+    } catch (_) {
+      names = const [];
+    }
+    if (!mounted || _topicOwner != uid) return;
+    setState(() {
+      _topics.addAll(
+        EvaCallTopic.values.where((topic) => names.contains(topic.name)),
+      );
+      _loadingTopics = false;
+    });
+  }
+
+  void _changeTopic(EvaCallTopic topic, bool enabled) {
+    final uid = _topicOwner;
+    if (_loadingTopics ||
+        uid == null ||
+        FirebaseAuth.instance.currentUser?.uid != uid) {
+      return;
+    }
+    setState(() {
+      if (enabled) {
+        _topics.add(topic);
+      } else {
+        _topics.remove(topic);
+      }
+    });
+    final names = _topics.map((topic) => topic.name).toList();
+    _topicWrites = _topicWrites.then((_) async {
+      try {
+        await _preferences.setStringList(_topicsKey(uid), names);
+      } catch (_) {
+        if (mounted && _topicOwner == uid) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text(
+                'Не удалось запомнить источники для следующих звонков.',
+              ),
+            ),
+          );
+        }
+      }
+    });
+  }
+
+  void _startCall() {
+    final selectedAccount =
+        _topicOwner != null &&
+        _topicOwner == FirebaseAuth.instance.currentUser?.uid;
+    final withNotes = selectedAccount && _withNotes;
+    final topics = selectedAccount ? Set.of(_topics) : <EvaCallTopic>{};
+    setState(() => _withNotes = false);
     unawaited(_call.start(withNotes: withNotes, topics: topics));
   }
 
@@ -98,9 +173,9 @@ class _EvaLiveVoiceScreenState extends State<EvaLiveVoiceScreen>
               if (!_useYandex) ...[
                 const SizedBox(height: 14),
                 const Text(
-                  'В разделе «Что учитывать» выберите источники для этого звонка. '
-                  'Ева может запросить последние записи по теме и передать их в Gemini. '
-                  'Google может хранить запросы до 55 дней. Вопрос о рецепте откроет карточку, '
+                  'В разделе «Что учитывать» выберите источники. Приложение запомнит выбор на этом устройстве, и его можно изменить перед любым звонком. '
+                  'Фрагменты выбранных записей могут передаваться сервису ИИ для ответа. Сервис может хранить запросы до 55 дней. '
+                  'Вопрос о рецепте откроет карточку, '
                   'в ней отметьте продукты и нажмите «Добавить выбранное». Голосового согласия недостаточно.',
                 ),
                 const SizedBox(height: 14),
@@ -113,8 +188,8 @@ class _EvaLiveVoiceScreenState extends State<EvaLiveVoiceScreen>
                 ),
                 const SizedBox(height: 14),
                 const Text(
-                  'Ева не хранит аудио и расшифровку звонка. Для итогов фрагменты '
-                  'расшифровки передаются в Gemini. Google может хранить эти запросы до 55 дней.',
+                  'Приложение сохраняет только итог, который вы подтвердили. '
+                  'Для подготовки итога сервис ИИ получает фрагменты расшифровки и может хранить запросы до 55 дней.',
                 ),
               ],
               const SizedBox(height: 20),
@@ -252,7 +327,7 @@ class _EvaLiveVoiceScreenState extends State<EvaLiveVoiceScreen>
                         ] else ...[
                           if (_call.recipe != null) _RecipePanel(call: _call),
                           const Text(
-                            'Во время звонка приложение передаёт звук с микрофона в $_provider для ответа Евы.',
+                            'Во время звонка приложение передаёт звук с микрофона сервису ИИ для ответа Евы.',
                             textAlign: TextAlign.center,
                           ),
                           const SizedBox(height: 8),
@@ -260,13 +335,9 @@ class _EvaLiveVoiceScreenState extends State<EvaLiveVoiceScreen>
                             _ContextPicker(
                               initiallyExpanded: widget.showContext,
                               selected: _topics,
-                              onChange: (topic, enabled) => setState(() {
-                                if (enabled) {
-                                  _topics.add(topic);
-                                } else {
-                                  _topics.remove(topic);
-                                }
-                              }),
+                              onChange: !_loadingTopics && _topicOwner != null
+                                  ? _changeTopic
+                                  : null,
                             ),
                             SwitchListTile.adaptive(
                               contentPadding: EdgeInsets.zero,
@@ -277,7 +348,7 @@ class _EvaLiveVoiceScreenState extends State<EvaLiveVoiceScreen>
                                   : null,
                               title: const Text('Подготовить итоги разговора'),
                               subtitle: const Text(
-                                'Для черновика Ева отправит фрагменты расшифровки в Gemini. Google может хранить их до 55 дней. Ева сохранит только итог, который вы подтвердите.',
+                                'Для черновика сервис ИИ получает фрагменты расшифровки и может хранить запросы до 55 дней. Ева сохранит итог после подтверждения.',
                               ),
                             ),
                           ],
@@ -287,7 +358,9 @@ class _EvaLiveVoiceScreenState extends State<EvaLiveVoiceScreen>
                                 ? 'Начать разговор'
                                 : 'Позвонить снова',
                             icon: Icons.call_outlined,
-                            onPressed: _call.canStart ? _startCall : null,
+                            onPressed: _call.canStart && !_loadingTopics
+                                ? _startCall
+                                : null,
                           ),
                           TextButton.icon(
                             onPressed: _showInstructions,
@@ -393,7 +466,7 @@ class _ContextPicker extends StatelessWidget {
   });
   final bool initiallyExpanded;
   final Set<EvaCallTopic> selected;
-  final void Function(EvaCallTopic, bool) onChange;
+  final void Function(EvaCallTopic, bool)? onChange;
   static const labels = {
     EvaCallTopic.food: (
       'Питание',
@@ -422,7 +495,7 @@ class _ContextPicker extends StatelessWidget {
       tilePadding: EdgeInsets.zero,
       children: [
         const Text(
-          'Только на этот звонок. По запросу Евы Gemini получит фрагменты выбранных данных. Google может хранить их до 55 дней.',
+          'Выбор сохраняется на этом устройстве. Во время звонка сервис ИИ может получить фрагменты выбранных записей и хранить запросы до 55 дней.',
         ),
         for (final entry in labels.entries)
           CheckboxListTile(
@@ -430,7 +503,9 @@ class _ContextPicker extends StatelessWidget {
             title: Text(entry.value.$1),
             subtitle: Text(entry.value.$2),
             value: selected.contains(entry.key),
-            onChanged: (value) => onChange(entry.key, value == true),
+            onChanged: onChange == null
+                ? null
+                : (value) => onChange!(entry.key, value == true),
           ),
       ],
     );

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:convert';
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -6,6 +7,7 @@ import 'package:firebase_storage/firebase_storage.dart';
 import 'package:flutter/foundation.dart';
 
 import '../models/shopping_categories.dart';
+import '../models/shopping_list_session.dart';
 import 'cycle_calculator.dart';
 import 'analytics_service.dart';
 
@@ -974,6 +976,34 @@ $harmonyContextText$healthContext
     final user = _auth.currentUser;
     if (user == null) return null;
     return _db.collection('users').doc(user.uid).collection('shopping_list').doc('current');
+  }
+
+  static ({String uid, ShoppingListSession cart})? _activeShoppingList;
+  static StreamSubscription<User?>? _shoppingAuthChanges;
+
+  ShoppingListSession shoppingListSession(String uid) {
+    if (_auth.currentUser?.uid != uid) {
+      throw StateError('Account changed');
+    }
+    final active = _activeShoppingList;
+    if (active?.uid == uid) return active!.cart;
+    active?.cart.dispose();
+
+    final cart = ShoppingListSession(
+      watch: () => watchShoppingCategories(uid),
+      save: (categories) => writeShoppingCategories(uid, categories),
+    );
+    _activeShoppingList = (uid: uid, cart: cart);
+    _shoppingAuthChanges ??= _auth.authStateChanges().listen((user) {
+      final active = _activeShoppingList;
+      if (active != null &&
+          active.uid != user?.uid &&
+          user?.uid == _auth.currentUser?.uid) {
+        _activeShoppingList = null;
+        active.cart.dispose();
+      }
+    });
+    return cart;
   }
 
   Stream<Object?> watchShoppingCategories(String uid) async* {

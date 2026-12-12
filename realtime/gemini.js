@@ -1,6 +1,7 @@
 import WebSocket from "ws";
 import { createPcmResampler } from "./pcm.js";
 import { EVA_INSTRUCTIONS, SAMPLE_RATE } from "./settings.js";
+import { createGeminiUsage } from "./usage.js";
 
 const INPUT_RATE = 16_000;
 const OUTPUT_RATE = 24_000;
@@ -21,10 +22,12 @@ export function openGeminiProvider(config) {
 export function createGeminiAdapter(socket, { model = "gemini-4-live", voice = "Aoede" } = {}) {
   const input = createPcmResampler(SAMPLE_RATE, INPUT_RATE);
   const output = createPcmResampler(OUTPUT_RATE, SAMPLE_RATE);
+  const usage = createGeminiUsage();
   let responding = false;
   let interruptedTurn = false;
 
   return {
+    name: "gemini",
     socket,
     setup: {
       setup: {
@@ -44,7 +47,9 @@ export function createGeminiAdapter(socket, { model = "gemini-4-live", voice = "
         data: converted.toString("base64"),
       } } };
     },
+    usage: () => usage.snapshot(),
     events(message) {
+      usage.observe(message);
       if (message?.error || message?.goAway) return [{ type: "error" }];
       if (message?.setupComplete) return [{ type: "ready" }];
 

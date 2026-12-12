@@ -39,6 +39,7 @@ export function createYandexAdapter(socket, voice = "dasha") {
   let userSpeaking = false;
   let responseId = null;
   return {
+    name: "yandex",
     socket,
     setup: yandexSessionSettings(voice),
     audioMessage: (audio) => ({ type: "input_audio_buffer.append", audio: audio.toString("base64") }),

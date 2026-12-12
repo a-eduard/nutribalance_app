@@ -18,7 +18,7 @@ function inbox(socket) {
   return () => queue.length ? Promise.resolve(queue.shift()) : new Promise((resolve) => waiting.push(resolve));
 }
 
-async function harness(t, { durationMs = 60_000, admissionError, provider = "yandex" } = {}) {
+async function harness(t, { durationMs = 60_000, admissionError, provider = "yandex", deadlineCode } = {}) {
   const upstream = new WebSocketServer({ port: 0 });
   await once(upstream, "listening");
   let mock;
@@ -52,6 +52,7 @@ async function harness(t, { durationMs = 60_000, admissionError, provider = "yan
       reserve: async () => admissionError ? { code: admissionError } : ({
         durationMs,
         deadlineMs: Date.now() + durationMs,
+        deadlineCode,
         release: async () => { releases++; },
       }),
     },
@@ -169,7 +170,7 @@ test("provider errors never expose vendor payloads to client or logs", testOptio
 });
 
 test("busy and exhausted users fail before starting the provider", testOptions, async (t) => {
-  for (const [admissionError, status] of [["busy", 409], ["quota", 429]]) {
+  for (const [admissionError, status] of [["busy", 409], ["quota", 429], ["pilot_closed", 410]]) {
     const h = await harness(t, { admissionError });
     const { socket } = h.connect("pilot");
     const [, response] = await once(socket, "unexpected-response");
@@ -177,6 +178,16 @@ test("busy and exhausted users fail before starting the provider", testOptions, 
     assert.equal(response.statusCode, status);
     assert.equal(h.opened, 0);
   }
+});
+
+test("a pilot deadline ends an active call with a distinct code", testOptions, async (t) => {
+  const h = await harness(t, { durationMs: 160, deadlineCode: "pilot_closed" });
+  const { next, socket } = h.connect("pilot");
+  const closed = once(socket, "close");
+  assert.equal((await next()).type, "ready");
+  assert.deepEqual(await next(), { type: "ended", code: "pilot_closed" });
+  await closed;
+  assert.equal(h.releases, 1);
 });
 
 test("Gemini setup, PCM duration, binary JSON, and interruption work over the Android protocol", testOptions, async (t) => {
@@ -201,18 +212,40 @@ test("Gemini setup, PCM duration, binary JSON, and interruption work over the An
     } }] } };
   };
 
-  h.fromProvider({ serverContent: audio(11, 1) });
+  h.fromProvider({
+    serverContent: audio(11, 1),
+    usageMetadata: { totalTokenCount: 1, promptTokensDetails: [{ modality: "AUDIO", tokenCount: 1 }] },
+  });
   assert.deepEqual(await next(), { type: "response_started" });
   assert.equal((await next()).readInt16LE(0), 11);
   h.fromProvider({ serverContent: { interrupted: true, ...audio(15) } });
   assert.deepEqual(await next(), { type: "interrupted" });
   h.fromProvider({ serverContent: audio(22) });
-  h.fromProvider({ serverContent: { turnComplete: true } });
-  h.fromProvider({ serverContent: { ...audio(33), turnComplete: true, interactionStatus: "IDLE" } });
+  h.fromProvider({
+    serverContent: { turnComplete: true },
+    usageMetadata: { totalTokenCount: 8, promptTokensDetails: [{ modality: "AUDIO", tokenCount: 6 }] },
+  });
+  h.fromProvider({
+    serverContent: { ...audio(33), turnComplete: true, interactionStatus: "IDLE" },
+    usageMetadata: { totalTokenCount: 20, responseTokenCount: 8, arbitraryUserData: "PHI" },
+  });
   assert.deepEqual(await next(), { type: "response_started" });
   const reply = await next();
   assert.equal(reply.length, 4_410 * 2);
   assert.equal(reply.readInt16LE(0), 33);
   assert.equal(reply.readInt16LE(reply.length - 2), 33);
   assert.deepEqual(await next(), { type: "response_done" });
+  const closed = once(socket, "close");
+  socket.send(JSON.stringify({ type: "end" }));
+  assert.deepEqual(await next(), { type: "ended", code: "client_closed" });
+  await closed;
+  const entry = h.reports.find(({ event }) => event === "client_closed");
+  assert.equal(entry.fields.inputPcmSamples, 4_410);
+  assert.equal(entry.fields.outputPcmSamples, 4_411);
+  assert.equal(entry.fields.inputAudioMs, 100);
+  assert.equal(entry.fields.outputAudioMs, 4_411 * 1000 / 44_100);
+  assert.deepEqual(entry.fields.geminiUsage, {
+    completedTurns: 2, turnsWithUsage: 2, totalTokenCount: 28, promptAudioTokens: 6, responseTokenCount: 8,
+  });
+  assert.equal(JSON.stringify(entry).includes("PHI"), false);
 });

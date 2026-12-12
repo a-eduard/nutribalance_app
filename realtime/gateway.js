@@ -81,6 +81,7 @@ export function createGateway({
       if (socket.destroyed || stopping) return;
       if (lease.code === "busy") return rejectUpgrade(socket, 409, "Conflict");
       if (lease.code === "quota") return rejectUpgrade(socket, 429, "Too Many Requests");
+      if (lease.code === "pilot_closed") return rejectUpgrade(socket, 410, "Gone");
       peers.handleUpgrade(request, socket, head, (client) => {
         const granted = lease;
         lease = undefined;
@@ -103,13 +104,15 @@ export function createGateway({
     let ended = false;
     let ready = false;
     let alive = true;
-    let incomingBytes = 0;
+    let inputPcmSamples = 0;
+    let outputPcmSamples = 0;
     const finishOnShutdown = () => finish("error", "disconnected");
     active.add(finishOnShutdown);
 
     const connectTimer = setTimeout(() => finish("error", "connection_timeout"), CONNECT_TIMEOUT_MS);
     const usableMs = Math.max(0, lease.deadlineMs - now());
-    const quotaTimer = setTimeout(() => finish("ended", "time_limit"), usableMs);
+    const deadlineCode = lease.deadlineCode ?? "time_limit";
+    const quotaTimer = setTimeout(() => finish("ended", deadlineCode), usableMs);
     const warningTimer = usableMs > 30_000 ? setTimeout(() => {
       if (ready && !ended) sendEvent("warning", { remainingMs: 30_000 });
     }, usableMs - 30_000) : undefined;
@@ -125,7 +128,7 @@ export function createGateway({
     client.on("close", () => finish("ended", "client_closed"));
     client.on("error", () => finish("error", "disconnected"));
     client.on("message", (data, binary) => {
-      if (ended) return;
+      if (ended || stopAtDeadline()) return;
       if (!binary) {
         return parseJson(data)?.type === "end"
           ? finish("ended", "client_closed")
@@ -135,28 +138,29 @@ export function createGateway({
         return finish("error", "invalid_audio");
       }
       // Allow a small startup burst while preventing faster-than-real-time audio.
-      incomingBytes += data.length;
-      if (incomingBytes > SAMPLE_RATE * 2 * ((now() - started) / 1000 + 2)) {
+      const frameSamples = data.length / 2;
+      if (inputPcmSamples + frameSamples > SAMPLE_RATE * ((now() - started) / 1000 + 2)) {
         return finish("error", "invalid_audio");
       }
       try {
         const message = provider.audioMessage(data);
-        if (message && !sendProvider(message)) finish("error", "disconnected");
+        if (message && !sendProvider(message)) return finish("error", "disconnected");
+        inputPcmSamples += frameSamples;
       } catch {
         finish("error", "invalid_audio");
       }
     });
 
-    if (usableMs === 0) return finish("ended", "time_limit");
+    if (usableMs === 0) return finish("ended", deadlineCode);
     try {
       provider = openProvider();
       provider.socket.on("error", () => finish("error", "provider_unavailable"));
       provider.socket.on("close", () => finish("error", "provider_unavailable"));
       provider.socket.on("open", () => {
-        if (!ended && !sendProvider(provider.setup)) finish("error", "provider_unavailable");
+        if (!ended && !stopAtDeadline() && !sendProvider(provider.setup)) finish("error", "provider_unavailable");
       });
       provider.socket.on("message", (data) => {
-        if (ended) return;
+        if (ended || stopAtDeadline()) return;
         try {
           for (const event of provider.events(parseJson(data))) {
             if (ended) break;
@@ -170,6 +174,12 @@ export function createGateway({
       finish("error", "provider_unavailable");
     }
 
+    function stopAtDeadline() {
+      if (now() < lease.deadlineMs) return false;
+      finish("ended", deadlineCode);
+      return true;
+    }
+
     function forwardProviderEvent(event) {
       if (event.type === "error") return finish("error", "provider_unavailable");
       if (!ready) {
@@ -179,7 +189,9 @@ export function createGateway({
         sendEvent("ready", { sampleRate: SAMPLE_RATE, durationMs: Math.max(0, lease.deadlineMs - now()) });
       } else if (event.type === "audio") {
         if (event.pcm.length % 2 !== 0) return finish("error", "provider_unavailable");
-        if (event.pcm.length > 0 && !checkedSend(client, event.pcm, true)) finish("error", "disconnected");
+        if (!event.pcm.length) return;
+        if (!checkedSend(client, event.pcm, true)) return finish("error", "disconnected");
+        outputPcmSamples += event.pcm.length / 2;
       } else if (event.type !== "ready") {
         sendEvent(event.type);
       }
@@ -205,7 +217,15 @@ export function createGateway({
         terminate.unref();
         client.once("close", () => clearTimeout(terminate));
       }
-      report(code, { durationMs: Math.max(0, now() - started) });
+      report(code, {
+        provider: provider?.name,
+        durationMs: Math.max(0, now() - started),
+        inputPcmSamples,
+        outputPcmSamples,
+        inputAudioMs: inputPcmSamples * 1000 / SAMPLE_RATE,
+        outputAudioMs: outputPcmSamples * 1000 / SAMPLE_RATE,
+        geminiUsage: provider?.usage?.(),
+      });
       safeClose(() => lease.release(), report);
     }
   }

@@ -27,6 +27,7 @@ test("a concurrent request cannot reserve twice and a clean retry reuses unused 
   const firestore = fakeFirestore();
   const quota = createFirestoreQuota(firestore, {
     maxCallMs: 5_000, userDailyMs: 10_000, poolDailyMs: 10_000, now: () => time,
+    pilotTotalMs: 20_000, pilotEndsAtMs: 100_000,
   });
   const [first, duplicate] = await Promise.all([quota.reserve("owner"), quota.reserve("owner")]);
   assert.equal(first.durationMs, 5_000);
@@ -45,6 +46,7 @@ test("the pilot pool is shared across accounts and a stale lease cannot release 
   let time = 0;
   const quota = createFirestoreQuota(fakeFirestore(), {
     maxCallMs: 2_000, userDailyMs: 10_000, poolDailyMs: 5_000, now: () => time,
+    pilotTotalMs: 10_000, pilotEndsAtMs: 10 * 86_400_000,
   });
   const previous = await quota.reserve("one");
   await quota.reserve("two");
@@ -57,4 +59,44 @@ test("the pilot pool is shared across accounts and a stale lease cannot release 
   assert.equal(current.durationMs, 2_000);
   await previous.release();
   assert.deepEqual(await quota.reserve("one"), { code: "busy" });
+});
+
+test("the lifetime quota survives UTC rollover and remains safe across service instances", async () => {
+  const db = fakeFirestore();
+  let now = 0;
+  const config = {
+    maxCallMs: 5_000,
+    poolDailyMs: 20_000,
+    pilotTotalMs: 6_000,
+    pilotEndsAtMs: 10 * 86_400_000,
+    now: () => now,
+  };
+  const firstServer = createFirestoreQuota(db, config);
+  const secondServer = createFirestoreQuota(db, config);
+  const [first, second] = await Promise.all([firstServer.reserve("one"), secondServer.reserve("two")]);
+  assert.equal(first.durationMs + second.durationMs, 6_000);
+  assert.deepEqual(await firstServer.reserve("three"), { code: "quota" });
+
+  now = 2_000;
+  await first.release();
+  await first.release();
+  now = 86_400_000;
+  const next = await secondServer.reserve("three");
+  assert.equal(next.durationMs, 3_000);
+  assert.deepEqual(await firstServer.reserve("four"), { code: "quota" });
+});
+
+test("calls stop at the pilot deadline, including across a service restart", async () => {
+  const db = fakeFirestore();
+  let now = 0;
+  const config = {
+    poolDailyMs: 20_000, pilotTotalMs: 20_000, pilotEndsAtMs: 8_000, now: () => now,
+  };
+  const quota = createFirestoreQuota(db, config);
+  const last = await quota.reserve("one");
+  assert.equal(last.durationMs, 8_000);
+  assert.equal(last.deadlineCode, "pilot_closed");
+  now = 8_000;
+  const restarted = createFirestoreQuota(db, config);
+  assert.deepEqual(await restarted.reserve("two"), { code: "pilot_closed" });
 });

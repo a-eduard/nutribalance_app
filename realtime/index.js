@@ -1,10 +1,11 @@
-import { initializeApp } from "firebase-admin/app";
+import { applicationDefault, initializeApp } from "firebase-admin/app";
 import { getAppCheck } from "firebase-admin/app-check";
 import { getAuth } from "firebase-admin/auth";
 import { getFirestore } from "firebase-admin/firestore";
 import { createGateway } from "./gateway.js";
 import { openGeminiProvider } from "./gemini.js";
 import { createFirestoreQuota } from "./quota.js";
+import { createGcsQuota } from "./quota-gcs.js";
 import { openYandexProvider } from "./yandex.js";
 
 function readProvider(env) {
@@ -37,21 +38,30 @@ function readConfig(env) {
 
   const projectId = env.FIREBASE_PROJECT_ID;
   const accounts = new Set((env.EVA_LIVE_PILOT_UIDS || "").split(",").map((uid) => uid.trim()).filter(Boolean));
-  const poolDailyMinutes = Number(env.EVA_LIVE_POOL_DAILY_MINUTES);
-  if (!projectId || !accounts.size ||
-      !Number.isSafeInteger(poolDailyMinutes) || poolDailyMinutes < 1 ||
-      !Number.isSafeInteger(poolDailyMinutes * 60_000)) {
-    throw new Error("incomplete_pilot_configuration");
-  }
+  if (!projectId || !accounts.size) throw new Error("incomplete_pilot_configuration");
+  const pilotEnd = env.EVA_LIVE_PILOT_ENDS_AT;
+  const pilotEndsAtMs = Date.parse(pilotEnd);
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/.test(pilotEnd ?? "") ||
+      !Number.isSafeInteger(pilotEndsAtMs)) throw new Error("invalid_pilot_end");
   return {
     enabled,
     port,
     accounts,
     projectId,
+    quotaBucket: env.EVA_LIVE_PILOT_QUOTA_BUCKET,
     openProvider: readProvider(env),
-    poolDailyMs: poolDailyMinutes * 60_000,
+    poolDailyMs: readMinutes(env.EVA_LIVE_POOL_DAILY_MINUTES, "invalid_daily_pool_minutes"),
+    pilotTotalMs: readMinutes(env.EVA_LIVE_PILOT_TOTAL_MINUTES, "invalid_pilot_total_minutes"),
+    pilotEndsAtMs,
     requireAppCheck: env.EVA_LIVE_REQUIRE_APP_CHECK === "true",
   };
+}
+
+function readMinutes(value, error) {
+  const minutes = Number(value);
+  const milliseconds = minutes * 60_000;
+  if (minutes < 1 || !Number.isInteger(minutes) || !Number.isSafeInteger(milliseconds)) throw new Error(error);
+  return milliseconds;
 }
 
 function listen() {
@@ -64,16 +74,29 @@ function listen() {
     return;
   }
 
-  const { enabled, port, projectId, accounts, requireAppCheck, poolDailyMs } = configuration;
+  const {
+    enabled, port, projectId, accounts, requireAppCheck, poolDailyMs, pilotTotalMs, pilotEndsAtMs, quotaBucket,
+  } = configuration;
   const app = enabled ? initializeApp({ projectId }) : undefined;
+  const limits = { poolDailyMs, pilotTotalMs, pilotEndsAtMs };
+  let quota;
+  if (enabled && quotaBucket) {
+    const credential = applicationDefault();
+    quota = createGcsQuota({
+      bucket: quotaBucket,
+      getAccessToken: async () => (await credential.getAccessToken()).access_token,
+    }, limits);
+  } else if (enabled) {
+    quota = createFirestoreQuota(getFirestore(app), limits);
+  }
   const gateway = createGateway({
     enabled,
     openProvider: configuration.openProvider,
-    quota: enabled ? createFirestoreQuota(getFirestore(app), { poolDailyMs }) : undefined,
+    quota,
     async authenticate(token, appCheckToken) {
       let auth;
       try {
-        auth = await getAuth(app).verifyIdToken(token, true);
+        auth = await getAuth(app).verifyIdToken(token, !quotaBucket);
         if (requireAppCheck) {
           if (typeof appCheckToken !== "string" || !appCheckToken || appCheckToken.length > 16_384) {
             return { denied: true };

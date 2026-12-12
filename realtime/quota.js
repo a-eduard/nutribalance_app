@@ -3,36 +3,39 @@ import { createHash, randomUUID } from "node:crypto";
 const DAY_MS = 86_400_000;
 const LEASE_GRACE_MS = 15_000;
 
-function budget(snapshot, maximum, durationMs) {
-  const available = maximum - (snapshot.data()?.reservedMs ?? 0);
-  return Math.min(available, durationMs);
-}
-
-export function createFirestoreQuota(
-  firestore,
-  { maxCallMs = 300_000, userDailyMs = 600_000, poolDailyMs, now = Date.now },
+export function createVoiceQuota(
+  transact,
+  { maxCallMs = 300_000, userDailyMs = 600_000, poolDailyMs, pilotTotalMs, pilotEndsAtMs, now = Date.now },
 ) {
-  const collection = firestore.collection("eva_live_voice_limits");
+  if (![poolDailyMs, pilotTotalMs, pilotEndsAtMs].every(Number.isSafeInteger)) {
+    throw new Error("invalid_voice_quota");
+  }
+  // A fixed document keeps the pilot's allowance across days and revisions.
+  const pilot = "pilot-total";
 
   return {
     async reserve(uid) {
+      if (pilotEndsAtMs - now() < 1_000) return { code: "pilot_closed" };
       const account = createHash("sha256").update(uid).digest("hex");
       const sessionId = randomUUID();
-      const lock = collection.doc("active-" + account);
+      const lock = "active-" + account;
 
-      return firestore.runTransaction(async (transaction) => {
+      return transact(async (transaction) => {
         const started = now();
+        const pilotRemainingMs = pilotEndsAtMs - started;
+        if (pilotRemainingMs < 1_000) return { code: "pilot_closed" };
         // Uses UTC, and charges a call to its start day even if midnight passes.
         const day = Math.floor(started / DAY_MS);
-        const user = collection.doc("user-" + day + "-" + account);
-        const pool = collection.doc("pool-" + day);
-        const [active, userBudget, poolBudget] = await transaction.getAll(lock, user, pool);
-        if ((active.data()?.expiresAtMs ?? 0) > started) return { code: "busy" };
+        const user = "user-" + day + "-" + account;
+        const pool = "pool-" + day;
+        const limits = [[user, userDailyMs], [pool, poolDailyMs], [pilot, pilotTotalMs]];
+        const [active, ...budgets] = await transaction.read(lock, ...limits.map(([reference]) => reference));
+        if ((active?.expiresAtMs ?? 0) > started) return { code: "busy" };
 
         const durationMs = Math.min(
           maxCallMs,
-          budget(userBudget, userDailyMs, maxCallMs),
-          budget(poolBudget, poolDailyMs, maxCallMs),
+          pilotRemainingMs,
+          ...limits.map(([, maximum], index) => maximum - reservedTime(budgets[index])),
         );
         if (durationMs < 1_000) return { code: "quota" };
 
@@ -40,23 +43,25 @@ export function createFirestoreQuota(
           sessionId,
           expiresAtMs: started + durationMs + LEASE_GRACE_MS,
         });
-        for (const [reference, snapshot] of [[user, userBudget], [pool, poolBudget]]) {
-          transaction.set(reference, { reservedMs: (snapshot.data()?.reservedMs ?? 0) + durationMs });
+        for (const [index, [reference]] of limits.entries()) {
+          transaction.set(reference, { reservedMs: reservedTime(budgets[index]) + durationMs });
         }
 
         return {
           durationMs,
           deadlineMs: started + durationMs,
+          deadlineCode: durationMs === pilotRemainingMs ? "pilot_closed" : "time_limit",
           async release() {
-            const unusedMs = Math.max(0, started + durationMs - now());
-            await firestore.runTransaction(async (releaseTransaction) => {
-              const [current, currentUser, currentPool] =
-                await releaseTransaction.getAll(lock, user, pool);
-              if (current.data()?.sessionId !== sessionId) return;
+            const unusedMs = Math.max(0, Math.min(durationMs, started + durationMs - now()));
+            await transact(async (releaseTransaction) => {
+              const [current, ...currentBudgets] = await releaseTransaction.read(
+                lock, ...limits.map(([reference]) => reference),
+              );
+              if (current?.sessionId !== sessionId) return;
               if (unusedMs > 0) {
-                for (const [reference, snapshot] of [[user, currentUser], [pool, currentPool]]) {
+                for (const [index, [reference]] of limits.entries()) {
                   releaseTransaction.set(reference, {
-                    reservedMs: Math.max(0, (snapshot.data()?.reservedMs ?? 0) - unusedMs),
+                    reservedMs: Math.max(0, reservedTime(currentBudgets[index]) - unusedMs),
                   });
                 }
               }
@@ -67,4 +72,23 @@ export function createFirestoreQuota(
       });
     },
   };
+}
+
+function reservedTime(entry) {
+  if (!entry) return 0;
+  const { reservedMs } = entry;
+  if (!Number.isSafeInteger(reservedMs) || reservedMs < 0) throw new Error("invalid_quota_counter");
+  return reservedMs;
+}
+
+export function createFirestoreQuota(firestore, options) {
+  const collection = firestore.collection("eva_live_voice_limits");
+  return createVoiceQuota((operation) => firestore.runTransaction((transaction) => operation({
+    async read(...names) {
+      const snapshots = await transaction.getAll(...names.map((name) => collection.doc(name)));
+      return snapshots.map((snapshot) => snapshot.data());
+    },
+    set: (name, value) => transaction.set(collection.doc(name), value),
+    delete: (name) => transaction.delete(collection.doc(name)),
+  })), options);
 }

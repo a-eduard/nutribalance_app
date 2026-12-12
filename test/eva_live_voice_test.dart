@@ -1,8 +1,48 @@
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter_application_1/screens/eva_live_voice_screen.dart';
 
 import 'package:flutter_application_1/services/eva_live_voice_service.dart';
 
 void main() {
+  testWidgets('разрешение на расшифровку выключено при открытии звонка', (
+    tester,
+  ) async {
+    const record = MethodChannel('com.llfbandit.record/messages');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(record, (_) async => null);
+    addTearDown(() => messenger.setMockMethodCallHandler(record, null));
+    await tester.pumpWidget(
+      MaterialApp(
+        home: EvaLiveVoiceScreen(
+          endpoint: Uri.parse('wss://pilot.example/voice'),
+        ),
+      ),
+    );
+    expect(find.textContaining('Google Gemini'), findsOneWidget);
+    final consent = find.byType(SwitchListTile);
+    expect(tester.widget<SwitchListTile>(consent).value, isFalse);
+    await tester.tap(find.text('Подготовить итоги разговора'));
+    await tester.pumpAndSettle();
+    expect(tester.widget<SwitchListTile>(consent).value, isTrue);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  test('итог сохраняется только как непустой текст', () {
+    expect(normalizeEvaLiveVoiceNote(null), isNull);
+    expect(normalizeEvaLiveVoiceNote({'text': 'черновик'}), isNull);
+    expect(normalizeEvaLiveVoiceNote('  \n '), isNull);
+    expect(normalizeEvaLiveVoiceNote('  короткий итог \n '), 'короткий итог');
+  });
+
+  test('ограничение длины совпадает с Unicode code points сервера', () {
+    final text = '🙂' * evaLiveVoiceNoteLimit;
+    expect(normalizeEvaLiveVoiceNote(' $text '), text);
+    expect(normalizeEvaLiveVoiceNote('$text!'), isNull);
+  });
+
   test('отключает запоздалое аудио при перебивании', () {
     final turn = EvaLiveVoiceTurn();
     expect(turn.acceptsAudio, isFalse);

@@ -7,6 +7,7 @@ import { openGeminiProvider } from "./gemini.js";
 import { createFirestoreQuota } from "./quota.js";
 import { createGcsQuota } from "./quota-gcs.js";
 import { openYandexProvider } from "./yandex.js";
+import { createGcsNoteStore, createNoteSummarizer } from "./notes.js";
 
 function readProvider(env) {
   const provider = env.EVA_LIVE_PROVIDER || "gemini";
@@ -16,7 +17,8 @@ function readProvider(env) {
       if (!apiKey) throw new Error("missing_gemini_api_key");
       const model = env.GEMINI_LIVE_MODEL;
       const voice = env.GEMINI_LIVE_VOICE;
-      return () => openGeminiProvider({ apiKey, model, voice });
+      return ({ transcriptConsent, previousNote }) =>
+        openGeminiProvider({ apiKey, model, voice, transcriptConsent, previousNote });
     }
     case "yandex": {
       const folder = env.YANDEX_FOLDER_ID;
@@ -49,6 +51,7 @@ function readConfig(env) {
     accounts,
     projectId,
     quotaBucket: env.EVA_LIVE_PILOT_QUOTA_BUCKET,
+    notesKey: !env.EVA_LIVE_PROVIDER || env.EVA_LIVE_PROVIDER === "gemini" ? env.GEMINI_API_KEY : undefined,
     openProvider: readProvider(env),
     poolDailyMs: readMinutes(env.EVA_LIVE_POOL_DAILY_MINUTES, "invalid_daily_pool_minutes"),
     pilotTotalMs: readMinutes(env.EVA_LIVE_PILOT_TOTAL_MINUTES, "invalid_pilot_total_minutes"),
@@ -80,12 +83,24 @@ function listen() {
   const app = enabled ? initializeApp({ projectId }) : undefined;
   const limits = { poolDailyMs, pilotTotalMs, pilotEndsAtMs };
   let quota;
+  let notes;
   if (enabled && quotaBucket) {
     const credential = applicationDefault();
-    quota = createGcsQuota({
+    const storage = {
       bucket: quotaBucket,
       getAccessToken: async () => (await credential.getAccessToken()).access_token,
-    }, limits);
+    };
+    quota = createGcsQuota(storage, limits);
+    if (configuration.notesKey) {
+      notes = {
+        ...createGcsNoteStore(storage),
+        summarize: createNoteSummarizer({
+          apiKey: configuration.notesKey,
+          model: process.env.GEMINI_LIVE_NOTES_MODEL,
+        }),
+        endsAtMs: pilotEndsAtMs,
+      };
+    }
   } else if (enabled) {
     quota = createFirestoreQuota(getFirestore(app), limits);
   }
@@ -93,6 +108,7 @@ function listen() {
     enabled,
     openProvider: configuration.openProvider,
     quota,
+    notes,
     async authenticate(token, appCheckToken) {
       let auth;
       try {

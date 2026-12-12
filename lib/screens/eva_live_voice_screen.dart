@@ -18,6 +18,14 @@ class EvaLiveVoiceScreen extends StatefulWidget {
 class _EvaLiveVoiceScreenState extends State<EvaLiveVoiceScreen>
     with WidgetsBindingObserver {
   late final _call = EvaLiveVoiceController(widget.endpoint);
+  bool _withNotes = false;
+  static const _useYandex =
+      String.fromEnvironment(
+        'EVA_LIVE_VOICE_PROVIDER',
+        defaultValue: 'gemini',
+      ) ==
+      'yandex';
+  static const _provider = _useYandex ? 'Yandex AI Studio' : 'Google Gemini';
 
   @override
   void initState() {
@@ -49,6 +57,12 @@ class _EvaLiveVoiceScreenState extends State<EvaLiveVoiceScreen>
     super.dispose();
   }
 
+  void _startCall() {
+    final withNotes = _withNotes;
+    setState(() => _withNotes = false);
+    unawaited(_call.start(withNotes: withNotes));
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
@@ -65,7 +79,18 @@ class _EvaLiveVoiceScreenState extends State<EvaLiveVoiceScreen>
                   listenable: _call,
                   builder: (context, _) {
                     final phase = _call.phase;
+                    final draft = _call.noteDraft;
+                    if (draft != null) {
+                      return _EvaNoteEditor(
+                        draft: draft,
+                        saving: _call.savingNote,
+                        error: _call.noteError,
+                        save: _call.saveNote,
+                        discard: _call.end,
+                      );
+                    }
                     final busy = phase == EvaLiveVoicePhase.connecting;
+                    final summarizing = phase == EvaLiveVoicePhase.summarizing;
                     final starting = phase == EvaLiveVoicePhase.idle;
                     final status = switch (phase) {
                       EvaLiveVoicePhase.idle => 'Ева на связи',
@@ -74,13 +99,12 @@ class _EvaLiveVoiceScreenState extends State<EvaLiveVoiceScreen>
                         _call.muted ? 'Микрофон выключен' : 'Ева слушает',
                       EvaLiveVoicePhase.thinking => 'Ева думает…',
                       EvaLiveVoicePhase.speaking => 'Ева говорит',
+                      EvaLiveVoicePhase.summarizing => 'Готовим итоги…',
                       EvaLiveVoicePhase.ended => 'Разговор завершён',
                     };
                     final description =
                         _call.notice ??
-                        (starting
-                            ? 'Во время звонка приложение передаёт звук с микрофона в Yandex AI Studio для ответа Евы.'
-                            : _call.active && _call.remainingSeconds <= 30
+                        (_call.active && _call.remainingSeconds <= 30
                             ? 'До конца звонка ${_call.remainingSeconds} с.'
                             : null);
                     return Column(
@@ -133,24 +157,43 @@ class _EvaLiveVoiceScreenState extends State<EvaLiveVoiceScreen>
                           ),
                           const SizedBox(height: 8),
                           OutlinedButton.icon(
-                            onPressed: () => _call.end(),
+                            onPressed: _call.finishCall,
                             icon: const Icon(Icons.call_end_rounded),
                             label: const Text('Завершить звонок'),
                           ),
-                        ] else if (busy) ...[
+                        ] else if (busy || summarizing) ...[
                           const CircularProgressIndicator(),
                           const SizedBox(height: 12),
                           TextButton(
                             onPressed: () => _call.end(),
-                            child: const Text('Отменить'),
+                            child: Text(
+                              summarizing ? 'Закрыть без итога' : 'Отменить',
+                            ),
                           ),
                         ] else ...[
+                          const Text(
+                            'Во время звонка приложение передаёт звук с микрофона в $_provider для ответа Евы.',
+                            textAlign: TextAlign.center,
+                          ),
+                          const SizedBox(height: 8),
+                          SwitchListTile.adaptive(
+                            contentPadding: EdgeInsets.zero,
+                            value: _withNotes,
+                            onChanged: _call.canStart
+                                ? (value) => setState(() => _withNotes = value)
+                                : null,
+                            title: const Text('Подготовить итоги разговора'),
+                            subtitle: const Text(
+                              'Для черновика Ева отправит фрагменты расшифровки в Gemini. Google может хранить их до 55 дней. Ева сохранит только итог, который вы подтвердите.',
+                            ),
+                          ),
+                          const SizedBox(height: 12),
                           EvaPrimaryButton(
                             label: starting
                                 ? 'Начать разговор'
                                 : 'Позвонить снова',
                             icon: Icons.call_outlined,
-                            onPressed: _call.canStart ? _call.start : null,
+                            onPressed: _call.canStart ? _startCall : null,
                           ),
                           if (!starting)
                             TextButton(
@@ -167,6 +210,76 @@ class _EvaLiveVoiceScreenState extends State<EvaLiveVoiceScreen>
           ),
         ),
       ),
+    );
+  }
+}
+
+class _EvaNoteEditor extends StatefulWidget {
+  const _EvaNoteEditor({
+    required this.draft,
+    required this.saving,
+    required this.error,
+    required this.save,
+    required this.discard,
+  });
+
+  final String draft;
+  final bool saving;
+  final String? error;
+  final Future<void> Function(String) save;
+  final Future<void> Function() discard;
+
+  @override
+  State<_EvaNoteEditor> createState() => _EvaNoteEditorState();
+}
+
+class _EvaNoteEditorState extends State<_EvaNoteEditor> {
+  late String _text = widget.draft;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final tooLong = _text.trim().runes.length > evaLiveVoiceNoteLimit;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Text('Итоги разговора', style: theme.textTheme.headlineSmall),
+        const SizedBox(height: 8),
+        const Text(
+          'Ева сможет учесть сохранённый итог в следующем звонке. Хранится один итог. Новое сохранение заменит предыдущий.',
+        ),
+        const SizedBox(height: 16),
+        TextFormField(
+          initialValue: widget.draft,
+          enabled: !widget.saving,
+          minLines: 3,
+          maxLines: 9,
+          maxLength: evaLiveVoiceNoteLimit,
+          textCapitalization: TextCapitalization.sentences,
+          onChanged: (value) => setState(() => _text = value),
+          decoration: InputDecoration(
+            labelText: 'Черновик',
+            errorText: tooLong ? 'Сократите итог до 800 символов.' : null,
+          ),
+        ),
+        if (widget.error case final String error) ...[
+          const SizedBox(height: 8),
+          Text(error, style: TextStyle(color: theme.colorScheme.error)),
+        ],
+        const SizedBox(height: 20),
+        EvaPrimaryButton(
+          label: 'Сохранить итоги',
+          loading: widget.saving,
+          onPressed: widget.saving || normalizeEvaLiveVoiceNote(_text) == null
+              ? null
+              : () => widget.save(_text),
+        ),
+        TextButton(
+          onPressed: widget.saving ? null : widget.discard,
+          child: const Text('Закрыть без сохранения'),
+        ),
+      ],
     );
   }
 }

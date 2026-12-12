@@ -14,6 +14,7 @@ enum EvaLiveVoicePhase {
   listening,
   thinking,
   speaking,
+  summarizing,
   ended,
 }
 
@@ -55,18 +56,27 @@ class EvaLiveVoiceController extends ChangeNotifier {
   final _turn = EvaLiveVoiceTurn();
   final _clock = Stopwatch();
   Future<void> _captureWork = Future.value();
+  Future<void>? _audioCleanup;
   Future<void>? _cleanup;
   StreamSubscription<Uint8List>? _capture;
   StreamSubscription<dynamic>? _socketEvents;
   StreamSubscription<User?>? _authEvents;
   HttpClient? _client;
+  HttpClient? _noteClient;
   WebSocket? _socket;
   Completer<int?>? _ready;
   Timer? _ticker;
+  Timer? _noteTimer;
+  String? _ownerUid;
+  String? _pendingDraft;
   int _generation = 0;
+  bool _withNotes = false;
   bool _disposed = false;
   bool muted = false;
   int remainingSeconds = 0;
+  String? noteDraft;
+  String? noteError;
+  bool savingNote = false;
   String? notice;
   EvaLiveVoicePhase phase = EvaLiveVoicePhase.idle;
 
@@ -80,6 +90,7 @@ class EvaLiveVoiceController extends ChangeNotifier {
   bool get canStart =>
       !_disposed &&
       _cleanup == null &&
+      noteDraft == null &&
       (phase == EvaLiveVoicePhase.idle || phase == EvaLiveVoicePhase.ended);
 
   bool _current(int generation) => !_disposed && generation == _generation;
@@ -88,13 +99,17 @@ class EvaLiveVoiceController extends ChangeNotifier {
     if (!_disposed) notifyListeners();
   }
 
-  Future<void> start() async {
+  Future<void> start({bool withNotes = false}) async {
     if (!canStart) return;
     final generation = ++_generation;
     phase = EvaLiveVoicePhase.connecting;
     remainingSeconds = 0;
     notice = null;
+    noteError = null;
     muted = false;
+    _withNotes = withNotes;
+    _audioCleanup = null;
+    _pendingDraft = null;
     _update();
 
     try {
@@ -104,8 +119,11 @@ class EvaLiveVoiceController extends ChangeNotifier {
         await end('Войдите в аккаунт, чтобы позвонить Еве.');
         return;
       }
-      _authEvents = auth.authStateChanges().listen((next) {
-        if (_current(generation) && next?.uid != user.uid) {
+      _ownerUid = user.uid;
+      _authEvents ??= auth.authStateChanges().listen((next) {
+        final ownerUid = _ownerUid;
+        if (!_disposed && ownerUid != null && next?.uid != ownerUid) {
+          _ownerUid = null;
           unawaited(end('Сессия аккаунта завершилась.'));
         }
       });
@@ -117,19 +135,12 @@ class EvaLiveVoiceController extends ChangeNotifier {
       }
       if (!_current(generation)) return;
 
-      final token = await user.getIdToken().timeout(const Duration(seconds: 8));
-      if (token == null || auth.currentUser?.uid != user.uid) {
+      final headers = await _credentials(user);
+      if (auth.currentUser?.uid != user.uid) {
         if (_current(generation)) await end('Войдите в аккаунт ещё раз.');
         return;
       }
-      final headers = <String, String>{'Authorization': 'Bearer $token'};
-      if (_requireAppCheck) {
-        final check = await FirebaseAppCheck.instance.getToken().timeout(
-          const Duration(seconds: 6),
-        );
-        if (check == null) throw StateError('Missing App Check token');
-        headers['X-Firebase-AppCheck'] = check;
-      }
+      if (withNotes) headers['X-Eva-Call-Notes'] = '1';
       if (!_current(generation)) return;
 
       final client = HttpClient()
@@ -202,6 +213,20 @@ class EvaLiveVoiceController extends ChangeNotifier {
     }
   }
 
+  Future<Map<String, String>> _credentials(User user) async {
+    final token = await user.getIdToken().timeout(const Duration(seconds: 8));
+    if (token == null) throw StateError('Missing ID token');
+    final headers = <String, String>{'Authorization': 'Bearer $token'};
+    if (_requireAppCheck) {
+      final check = await FirebaseAppCheck.instance.getToken().timeout(
+        const Duration(seconds: 6),
+      );
+      if (check == null) throw StateError('Missing App Check token');
+      headers['X-Firebase-AppCheck'] = check;
+    }
+    return headers;
+  }
+
   static String _handshakeMessage(int? status) => switch (status) {
     401 => 'Войдите в аккаунт ещё раз.',
     403 => 'Голосовой режим пока недоступен для этого аккаунта.',
@@ -265,9 +290,24 @@ class EvaLiveVoiceController extends ChangeNotifier {
             remainingSeconds = (left / 1000).ceil();
           }
         }
+      case 'note_draft':
+        if (phase == EvaLiveVoicePhase.summarizing && _withNotes && _ownsNote) {
+          _pendingDraft ??= normalizeEvaLiveVoiceNote(decoded['text']);
+        }
+      case 'note_unavailable':
+        if (phase == EvaLiveVoicePhase.summarizing) _pendingDraft = null;
       case 'ended':
+        if (phase == EvaLiveVoicePhase.summarizing) {
+          unawaited(_completeNote());
+        } else {
+          unawaited(end(_endMessage(decoded['code'])));
+        }
       case 'error':
-        unawaited(end(_endMessage(decoded['code'])));
+        unawaited(
+          phase == EvaLiveVoicePhase.summarizing
+              ? end('Не удалось подготовить итоги разговора.')
+              : end(_endMessage(decoded['code'])),
+        );
     }
     _update();
   }
@@ -395,7 +435,12 @@ class EvaLiveVoiceController extends ChangeNotifier {
   }
 
   void _disconnected(int generation) {
-    if (_current(generation)) unawaited(end(_endMessage(null)));
+    if (!_current(generation)) return;
+    unawaited(
+      phase == EvaLiveVoicePhase.summarizing
+          ? _completeNote()
+          : end(_endMessage(null)),
+    );
   }
 
   Future<void> _stopCapture() async {
@@ -405,18 +450,84 @@ class EvaLiveVoiceController extends ChangeNotifier {
     if (capture != null) await _recorder.cancel();
   }
 
-  Future<void> end([String? reason]) {
+  Future<void> finishCall() async {
+    if (!active) return;
+    final socket = _socket;
+    if (!_withNotes || !_ownsNote || socket?.readyState != WebSocket.open) {
+      await end();
+      return;
+    }
+    phase = EvaLiveVoicePhase.summarizing;
+    muted = true;
+    _stopCallClock();
+    _turn.interrupt();
+    unawaited(_stopAudio());
+    _noteTimer = Timer(const Duration(seconds: 12), () {
+      unawaited(_completeNote());
+    });
+    _update();
+    try {
+      socket!.add(jsonEncode({'type': 'end'}));
+    } on StateError {
+      await _completeNote();
+    }
+  }
+
+  bool get _ownsNote =>
+      _ownerUid != null && FirebaseAuth.instance.currentUser?.uid == _ownerUid;
+
+  Future<void> _completeNote() {
+    if (phase != EvaLiveVoicePhase.summarizing) return Future.value();
+    final draft = _ownsNote ? _pendingDraft : null;
+    return _end(
+      reason: draft != null ? null : 'Не удалось подготовить итоги разговора.',
+      draft: draft,
+    );
+  }
+
+  void _stopCallClock() {
+    _clock.stop();
+    _ticker?.cancel();
+    _ticker = null;
+  }
+
+  Future<void> _stopAudio() => _audioCleanup ??= _quiet(() async {
+    await Future.wait<void>([
+      _quiet(() => _audio.invokeMethod<void>('clear')),
+      _quiet(_syncCapture),
+    ]);
+    await _audio.invokeMethod<void>('close');
+  });
+
+  Future<void> end([String? reason]) => _end(reason: reason);
+
+  Future<void> _end({String? reason, String? draft}) {
+    final discardDraft = draft == null && (noteDraft != null || savingNote);
+    if (discardDraft) {
+      _generation++;
+      _noteClient?.close(force: true);
+      noteDraft = null;
+      noteError = null;
+      savingNote = false;
+      if (reason != null) notice = reason;
+      _update();
+    }
     final cleaning = _cleanup;
     if (cleaning != null) return cleaning;
-    final ending = active || phase == EvaLiveVoicePhase.connecting;
+    final ending =
+        active ||
+        phase == EvaLiveVoicePhase.connecting ||
+        phase == EvaLiveVoicePhase.summarizing;
     if (!ending) return Future.value();
     _generation++;
     phase = EvaLiveVoicePhase.ended;
     notice = reason;
+    noteDraft = draft;
+    _pendingDraft = null;
+    _noteTimer?.cancel();
+    _noteTimer = null;
     _turn.interrupt();
-    _clock.stop();
-    _ticker?.cancel();
-    _ticker = null;
+    _stopCallClock();
     final pendingReady = _ready;
     _ready = null;
     if (pendingReady != null && !pendingReady.isCompleted) {
@@ -425,11 +536,9 @@ class EvaLiveVoiceController extends ChangeNotifier {
     final client = _client;
     final socket = _socket;
     final events = _socketEvents;
-    final account = _authEvents;
     _client = null;
     _socket = null;
     _socketEvents = null;
-    _authEvents = null;
     final operation =
         Future.wait<void>([
           _quiet(() async {
@@ -440,14 +549,7 @@ class EvaLiveVoiceController extends ChangeNotifier {
               client?.close(force: true);
             }
           }),
-          _quiet(() async {
-            await account?.cancel();
-          }),
-          _quiet(() async {
-            await _quiet(() => _audio.invokeMethod<void>('clear'));
-            await _quiet(_syncCapture);
-            await _audio.invokeMethod<void>('close');
-          }),
+          _stopAudio(),
         ]).then<void>((_) {
           _cleanup = null;
           _update();
@@ -455,6 +557,52 @@ class EvaLiveVoiceController extends ChangeNotifier {
     _cleanup = operation;
     _update();
     return operation;
+  }
+
+  Future<void> saveNote(String raw) async {
+    final text = normalizeEvaLiveVoiceNote(raw);
+    if (savingNote || noteDraft == null || text == null) return;
+    if (!_ownsNote) {
+      await end('Сессия аккаунта завершилась.');
+      return;
+    }
+    final user = FirebaseAuth.instance.currentUser!;
+    final generation = _generation;
+    savingNote = true;
+    noteError = null;
+    _update();
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 8);
+    _noteClient = client;
+    try {
+      final headers = await _credentials(user);
+      if (!_current(generation) || !_ownsNote) return;
+      final request = await client
+          .putUrl(endpoint.replace(scheme: 'https', path: '/voice/note'))
+          .timeout(const Duration(seconds: 8));
+      request.followRedirects = false;
+      request.headers.contentType = ContentType.json;
+      headers.forEach(request.headers.set);
+      if (!_current(generation) || !_ownsNote) return;
+      request.add(utf8.encode(jsonEncode({'text': text})));
+      final result = await request.close().timeout(const Duration(seconds: 10));
+      if (!_current(generation) || !_ownsNote) return;
+      if (result.statusCode != HttpStatus.noContent) {
+        throw StateError('Note was not saved');
+      }
+      noteDraft = null;
+      notice = 'Итоги сохранены.';
+    } catch (_) {
+      if (_current(generation) && _ownsNote) {
+        noteError = 'Не удалось сохранить итоги. Попробуйте ещё раз.';
+      }
+    } finally {
+      client.close(force: true);
+      if (identical(_noteClient, client)) _noteClient = null;
+      if (_current(generation)) {
+        savingNote = false;
+        _update();
+      }
+    }
   }
 
   static Future<void> _quiet(Future<void> Function() operation) async {
@@ -469,9 +617,24 @@ class EvaLiveVoiceController extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _audio.setMethodCallHandler(null);
+    unawaited(
+      _quiet(() async {
+        await _authEvents?.cancel();
+      }),
+    );
     unawaited(end().whenComplete(() => _quiet(_recorder.dispose)));
     super.dispose();
   }
+}
+
+const evaLiveVoiceNoteLimit = 800;
+
+String? normalizeEvaLiveVoiceNote(Object? raw) {
+  if (raw is! String) return null;
+  final text = raw.trim();
+  return text.isEmpty || text.runes.length > evaLiveVoiceNoteLimit
+      ? null
+      : text;
 }
 
 class _VoiceHttpClient implements HttpClient {

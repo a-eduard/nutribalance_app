@@ -63,6 +63,52 @@ class _EvaLiveVoiceScreenState extends State<EvaLiveVoiceScreen>
     unawaited(_call.start(withNotes: withNotes));
   }
 
+  void _showInstructions() {
+    EvaSheet.show<void>(
+      context,
+      builder: (context) => SafeArea(
+        top: false,
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const EvaSheetHeader(title: 'Как позвонить Еве'),
+              const Text(
+                'Нажмите «Начать разговор» и разрешите доступ к микрофону. '
+                'Говорите как по телефону. Микрофон можно выключить в любой момент.',
+              ),
+              const SizedBox(height: 14),
+              const Text(
+                'Для Premium запланировано 30 минут в месяц, до 5 минут за звонок. '
+                'В закрытом пилоте действует отдельный тестовый лимит.',
+              ),
+              if (!_useYandex) ...[
+                const SizedBox(height: 14),
+                const Text(
+                  'Чтобы продолжить тему в следующий раз, перед звонком включите '
+                  '«Подготовить итоги разговора». После завершения можно отредактировать '
+                  'и сохранить заметку. Новый итог заменит предыдущий. '
+                  'В пилоте у сохранённой заметки нет автоматического срока удаления.',
+                ),
+                const SizedBox(height: 14),
+                const Text(
+                  'Ева не хранит аудио и расшифровку звонка. Для итогов фрагменты '
+                  'расшифровки передаются в Gemini. Google может хранить эти запросы до 55 дней.',
+                ),
+              ],
+              const SizedBox(height: 20),
+              FilledButton.tonal(
+                onPressed: () => Navigator.of(context).pop(),
+                child: const Text('Понятно'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
@@ -176,17 +222,19 @@ class _EvaLiveVoiceScreenState extends State<EvaLiveVoiceScreen>
                             textAlign: TextAlign.center,
                           ),
                           const SizedBox(height: 8),
-                          SwitchListTile.adaptive(
-                            contentPadding: EdgeInsets.zero,
-                            value: _withNotes,
-                            onChanged: _call.canStart
-                                ? (value) => setState(() => _withNotes = value)
-                                : null,
-                            title: const Text('Подготовить итоги разговора'),
-                            subtitle: const Text(
-                              'Для черновика Ева отправит фрагменты расшифровки в Gemini. Google может хранить их до 55 дней. Ева сохранит только итог, который вы подтвердите.',
+                          if (!_useYandex)
+                            SwitchListTile.adaptive(
+                              contentPadding: EdgeInsets.zero,
+                              value: _withNotes,
+                              onChanged: _call.canStart
+                                  ? (value) =>
+                                        setState(() => _withNotes = value)
+                                  : null,
+                              title: const Text('Подготовить итоги разговора'),
+                              subtitle: const Text(
+                                'Для черновика Ева отправит фрагменты расшифровки в Gemini. Google может хранить их до 55 дней. Ева сохранит только итог, который вы подтвердите.',
+                              ),
                             ),
-                          ),
                           const SizedBox(height: 12),
                           EvaPrimaryButton(
                             label: starting
@@ -195,10 +243,15 @@ class _EvaLiveVoiceScreenState extends State<EvaLiveVoiceScreen>
                             icon: Icons.call_outlined,
                             onPressed: _call.canStart ? _startCall : null,
                           ),
+                          TextButton.icon(
+                            onPressed: _showInstructions,
+                            icon: const Icon(Icons.info_outline),
+                            label: const Text('Инструкция'),
+                          ),
                           if (!starting)
                             TextButton(
                               onPressed: () => Navigator.of(context).maybePop(),
-                              child: const Text('Вернуться в чат'),
+                              child: const Text('Назад'),
                             ),
                         ],
                       ],

@@ -1,12 +1,11 @@
 // Вкладка «Ева» — главный экран ИИ-помощниц и инструментов.
-// Сюда же позже встанут курс «30 дней с Евой», челленджи и голосовая Ева.
-
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 import 'package:phosphor_flutter/phosphor_flutter.dart';
 
 import '../services/analytics_service.dart';
+import '../services/eva_live_voice_service.dart';
 import '../theme/eva_colors.dart';
 import '../widgets/dashboard/cycle_nutrition_card.dart';
 import '../widgets/eva_ui.dart';
@@ -14,6 +13,7 @@ import 'ai_chat_screen.dart';
 import 'challenges/challenges_screen.dart';
 import 'course/course_content.dart';
 import 'course/course_screen.dart';
+import 'eva_live_voice_screen.dart';
 import 'health_screen.dart';
 import 'cosmetic_shelf_screen.dart';
 import 'label_scanner_screen.dart';
@@ -33,6 +33,7 @@ class EvaHubScreen extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final voiceEndpoint = EvaLiveVoiceController.configuredEndpoint;
     return Scaffold(
       backgroundColor: Colors.transparent,
       body: EvaBackground(
@@ -45,6 +46,18 @@ class EvaHubScreen extends StatelessWidget {
               const SizedBox(height: 4),
               Text('Ева', style: theme.textTheme.displaySmall),
               const SizedBox(height: 18),
+              if (voiceEndpoint != null) ...[
+                EvaPrimaryButton(
+                  label: 'Позвонить Еве',
+                  icon: Icons.call_outlined,
+                  onPressed: () => _open(
+                    context,
+                    EvaLiveVoiceScreen(endpoint: voiceEndpoint),
+                    'voice_call',
+                  ),
+                ),
+                const SizedBox(height: 16),
+              ],
               _AssistantCard(
                 emoji: '🥗',
                 title: 'Питание',

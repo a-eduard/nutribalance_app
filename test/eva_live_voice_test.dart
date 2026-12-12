@@ -24,6 +24,16 @@ void main() {
     expect(find.textContaining('Google Gemini'), findsOneWidget);
     final consent = find.byType(SwitchListTile);
     expect(tester.widget<SwitchListTile>(consent).value, isFalse);
+    final guide = find.text('Инструкция');
+    await tester.ensureVisible(guide);
+    await tester.tap(guide);
+    await tester.pumpAndSettle();
+    expect(find.text('Как позвонить Еве'), findsOneWidget);
+    expect(find.textContaining('30 минут в месяц'), findsOneWidget);
+    expect(find.textContaining('эти запросы до 55 дней'), findsOneWidget);
+    await tester.tap(find.text('Понятно'));
+    await tester.pumpAndSettle();
+    expect(tester.widget<SwitchListTile>(consent).value, isFalse);
     await tester.tap(find.text('Подготовить итоги разговора'));
     await tester.pumpAndSettle();
     expect(tester.widget<SwitchListTile>(consent).value, isTrue);

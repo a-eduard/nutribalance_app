@@ -100,3 +100,26 @@ test("calls stop at the pilot deadline, including across a service restart", asy
   const restarted = createFirestoreQuota(db, config);
   assert.deepEqual(await restarted.reserve("two"), { code: "pilot_closed" });
 });
+
+test("only the configured owner can keep calling after all budgets run out", async () => {
+  let time = 0;
+  const quota = createFirestoreQuota(fakeFirestore(), {
+    userDailyMs: 2000, poolDailyMs: 2000, pilotTotalMs: 2000, pilotEndsAtMs: 4000000,
+    unlimitedUid: "owner", now: () => time,
+  });
+  const guest = await quota.reserve("guest", { extendedSession: true });
+  assert.equal(guest.durationMs, 2000);
+  time += 2000;
+  await guest.release();
+  assert.deepEqual(await quota.reserve("other", { extendedSession: true }), { code: "quota" });
+  for (const extendedSession of [false, true, true]) {
+    const call = await quota.reserve("owner", { extendedSession });
+    assert.equal(call.unlimited, true);
+    assert.equal(call.durationMs, extendedSession ? 600000 : 300000);
+    assert.deepEqual(await quota.reserve("owner"), { code: "busy" });
+    time += call.durationMs;
+    await call.release();
+  }
+  time = 4000000;
+  assert.deepEqual(await quota.reserve("owner"), { code: "pilot_closed" });
+});

@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import '../services/eva_live_voice_service.dart';
 import '../theme/eva_colors.dart';
 import '../widgets/eva_ui.dart';
+import 'shopping_list_screen.dart';
 
 class EvaLiveVoiceScreen extends StatefulWidget {
   const EvaLiveVoiceScreen({super.key, required this.endpoint});
@@ -19,6 +20,7 @@ class _EvaLiveVoiceScreenState extends State<EvaLiveVoiceScreen>
     with WidgetsBindingObserver {
   late final _call = EvaLiveVoiceController(widget.endpoint);
   bool _withNotes = false;
+  final _topics = <EvaCallTopic>{};
   static const _useYandex =
       String.fromEnvironment(
         'EVA_LIVE_VOICE_PROVIDER',
@@ -36,7 +38,8 @@ class _EvaLiveVoiceScreenState extends State<EvaLiveVoiceScreen>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    if (ModalRoute.isCurrentOf(context) == false) {
+    if (ModalRoute.isCurrentOf(context) == false &&
+        _call.phase != EvaLiveVoicePhase.ended) {
       unawaited(_call.end('Разговор завершён при переходе на другой экран.'));
     }
   }
@@ -59,8 +62,12 @@ class _EvaLiveVoiceScreenState extends State<EvaLiveVoiceScreen>
 
   void _startCall() {
     final withNotes = _withNotes;
-    setState(() => _withNotes = false);
-    unawaited(_call.start(withNotes: withNotes));
+    final topics = Set.of(_topics);
+    setState(() {
+      _withNotes = false;
+      _topics.clear();
+    });
+    unawaited(_call.start(withNotes: withNotes, topics: topics));
   }
 
   void _showInstructions() {
@@ -81,11 +88,19 @@ class _EvaLiveVoiceScreenState extends State<EvaLiveVoiceScreen>
               const SizedBox(height: 14),
               const Text(
                 'Для Premium запланировано 30 минут в месяц, до 5 минут за звонок. '
-                'В закрытом пилоте действует отдельный тестовый лимит.',
+                'У владельца в пилоте минуты безлимитные. Одно соединение длится до 10 минут, затем можно позвонить снова.',
               ),
               if (!_useYandex) ...[
                 const SizedBox(height: 14),
                 const Text(
+                  'В разделе «Что учитывать» выберите источники для этого звонка. '
+                  'Ева может запросить последние записи по теме и передать их в Gemini. '
+                  'Google может хранить запросы до 55 дней. Вопрос о рецепте откроет карточку, '
+                  'в ней отметьте продукты и нажмите «Добавить выбранное». Голосового согласия недостаточно.',
+                ),
+                const SizedBox(height: 14),
+                const Text(
+                  'Для списка косметики в черновике включите итоги перед звонком. '
                   'Чтобы продолжить тему в следующий раз, перед звонком включите '
                   '«Подготовить итоги разговора». После завершения можно отредактировать '
                   'и сохранить заметку. Новый итог заменит предыдущий. '
@@ -127,12 +142,17 @@ class _EvaLiveVoiceScreenState extends State<EvaLiveVoiceScreen>
                     final phase = _call.phase;
                     final draft = _call.noteDraft;
                     if (draft != null) {
-                      return _EvaNoteEditor(
-                        draft: draft,
-                        saving: _call.savingNote,
-                        error: _call.noteError,
-                        save: _call.saveNote,
-                        discard: _call.end,
+                      return Column(
+                        children: [
+                          _EvaNoteEditor(
+                            draft: draft,
+                            saving: _call.savingNote,
+                            error: _call.noteError,
+                            save: _call.saveNote,
+                            discard: _call.discardNote,
+                          ),
+                          if (_call.recipe != null) _RecipePanel(call: _call),
+                        ],
                       );
                     }
                     final busy = phase == EvaLiveVoicePhase.connecting;
@@ -157,15 +177,15 @@ class _EvaLiveVoiceScreenState extends State<EvaLiveVoiceScreen>
                       mainAxisSize: MainAxisSize.min,
                       children: [
                         Container(
-                          width: 96,
-                          height: 96,
+                          width: 72,
+                          height: 72,
                           decoration: BoxDecoration(
                             gradient: context.eva.hero,
                             shape: BoxShape.circle,
                           ),
                           child: const Icon(
                             Icons.graphic_eq_rounded,
-                            size: 46,
+                            size: 36,
                             color: Colors.white,
                           ),
                         ),
@@ -178,6 +198,13 @@ class _EvaLiveVoiceScreenState extends State<EvaLiveVoiceScreen>
                             textAlign: TextAlign.center,
                           ),
                         ),
+                        if (_call.active && _call.unlimited) ...[
+                          const SizedBox(height: 8),
+                          const Text(
+                            'Безлимит минут · аккаунт владельца',
+                            textAlign: TextAlign.center,
+                          ),
+                        ],
                         if (description != null) ...[
                           const SizedBox(height: 12),
                           Text(
@@ -186,7 +213,7 @@ class _EvaLiveVoiceScreenState extends State<EvaLiveVoiceScreen>
                             textAlign: TextAlign.center,
                           ),
                         ],
-                        const SizedBox(height: 28),
+                        const SizedBox(height: 16),
                         if (_call.active) ...[
                           FilledButton.tonalIcon(
                             onPressed: _call.toggleMute,
@@ -207,6 +234,7 @@ class _EvaLiveVoiceScreenState extends State<EvaLiveVoiceScreen>
                             icon: const Icon(Icons.call_end_rounded),
                             label: const Text('Завершить звонок'),
                           ),
+                          if (_call.recipe != null) _RecipePanel(call: _call),
                         ] else if (busy || summarizing) ...[
                           const CircularProgressIndicator(),
                           const SizedBox(height: 12),
@@ -217,12 +245,23 @@ class _EvaLiveVoiceScreenState extends State<EvaLiveVoiceScreen>
                             ),
                           ),
                         ] else ...[
+                          if (_call.recipe != null) _RecipePanel(call: _call),
                           const Text(
                             'Во время звонка приложение передаёт звук с микрофона в $_provider для ответа Евы.',
                             textAlign: TextAlign.center,
                           ),
                           const SizedBox(height: 8),
-                          if (!_useYandex)
+                          if (!_useYandex) ...[
+                            _ContextPicker(
+                              selected: _topics,
+                              onChange: (topic, enabled) => setState(() {
+                                if (enabled) {
+                                  _topics.add(topic);
+                                } else {
+                                  _topics.remove(topic);
+                                }
+                              }),
+                            ),
                             SwitchListTile.adaptive(
                               contentPadding: EdgeInsets.zero,
                               value: _withNotes,
@@ -235,6 +274,7 @@ class _EvaLiveVoiceScreenState extends State<EvaLiveVoiceScreen>
                                 'Для черновика Ева отправит фрагменты расшифровки в Gemini. Google может хранить их до 55 дней. Ева сохранит только итог, который вы подтвердите.',
                               ),
                             ),
+                          ],
                           const SizedBox(height: 12),
                           EvaPrimaryButton(
                             label: starting
@@ -308,11 +348,13 @@ class _EvaNoteEditorState extends State<_EvaNoteEditor> {
           enabled: !widget.saving,
           minLines: 3,
           maxLines: 9,
-          maxLength: evaLiveVoiceNoteLimit,
+
           textCapitalization: TextCapitalization.sentences,
           onChanged: (value) => setState(() => _text = value),
           decoration: InputDecoration(
             labelText: 'Черновик',
+            counterText:
+                '${_text.trim().runes.length} / $evaLiveVoiceNoteLimit',
             errorText: tooLong ? 'Сократите итог до 800 символов.' : null,
           ),
         ),
@@ -333,6 +375,159 @@ class _EvaNoteEditorState extends State<_EvaNoteEditor> {
           child: const Text('Закрыть без сохранения'),
         ),
       ],
+    );
+  }
+}
+
+class _ContextPicker extends StatelessWidget {
+  const _ContextPicker({required this.selected, required this.onChange});
+  final Set<EvaCallTopic> selected;
+  final void Function(EvaCallTopic, bool) onChange;
+  static const labels = {
+    EvaCallTopic.food: (
+      'Питание',
+      'Чат, анкета о питании, цели, дневник и сканы продуктов',
+    ),
+    EvaCallTopic.care: (
+      'Косметолог',
+      'Чат, полка, анализ кожи, сканы и план ухода',
+    ),
+    EvaCallTopic.health: (
+      'Самочувствие',
+      'Чат об анализах, профиль, аллергии, цикл, сон и активность',
+    ),
+  };
+
+  @override
+  Widget build(BuildContext context) {
+    final summary = selected.isEmpty
+        ? 'Источники не выбраны'
+        : selected.map((topic) => labels[topic]!.$1).join(' · ');
+    return ExpansionTile(
+      title: const Text('Что учитывать'),
+      subtitle: Text(summary, style: Theme.of(context).textTheme.bodySmall),
+      leading: const Icon(Icons.tune_rounded),
+      tilePadding: EdgeInsets.zero,
+      children: [
+        const Text(
+          'Только на этот звонок. По запросу Евы Gemini получит фрагменты выбранных данных. Google может хранить их до 55 дней.',
+        ),
+        for (final entry in labels.entries)
+          CheckboxListTile(
+            contentPadding: EdgeInsets.zero,
+            title: Text(entry.value.$1),
+            subtitle: Text(entry.value.$2),
+            value: selected.contains(entry.key),
+            onChanged: (value) => onChange(entry.key, value == true),
+          ),
+      ],
+    );
+  }
+}
+
+class _RecipePanel extends StatelessWidget {
+  const _RecipePanel({required this.call});
+  final EvaLiveVoiceController call;
+
+  @override
+  Widget build(BuildContext context) {
+    final recipe = call.recipe!;
+    final theme = Theme.of(context);
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 14),
+      child: EvaCard(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(recipe.title, style: theme.textTheme.titleLarge),
+            Text(
+              'Порций — ${recipe.servings}',
+              style: theme.textTheme.bodySmall,
+            ),
+            if (call.checkingIngredients) const LinearProgressIndicator(),
+            for (final item in recipe.ingredients) _ingredient(item),
+            if (call.hasAmountConflict &&
+                call.addedIngredients == null &&
+                !call.checkingIngredients)
+              CheckboxListTile(
+                contentPadding: EdgeInsets.zero,
+                value: call.keepAmounts,
+                title: const Text('Оставить прежние количества'),
+                subtitle: const Text(
+                  'В списке уже есть продукты с другим количеством. Можно добавить только недостающие продукты или пропустить рецепт.',
+                ),
+                onChanged: call.canChangeIngredients
+                    ? (value) => call.confirmAmounts(value == true)
+                    : null,
+              ),
+            if (call.shoppingError case final error?)
+              Text(error, style: TextStyle(color: theme.colorScheme.error)),
+            if (call.shoppingLookupFailed)
+              TextButton(
+                onPressed: call.retryShoppingLookup,
+                child: const Text('Сверить ещё раз'),
+              )
+            else if (call.addedIngredients case final total?)
+              Text(
+                total == 0
+                    ? 'Выбранные продукты уже в списке.'
+                    : 'Добавлено в список — $total',
+                style: theme.textTheme.titleMedium,
+              )
+            else
+              FilledButton(
+                onPressed: call.canAddIngredients
+                    ? call.addSelectedIngredients
+                    : null,
+                child: Text(
+                  call.addingIngredients ? 'Добавляем…' : 'Добавить выбранное',
+                ),
+              ),
+            if (call.canOpenShoppingList && call.noteDraft == null)
+              TextButton(
+                onPressed: () => Navigator.of(context).push(
+                  MaterialPageRoute(builder: (_) => const ShoppingListScreen()),
+                ),
+                child: const Text('Открыть список покупок'),
+              ),
+            TextButton(
+              onPressed: call.addingIngredients ? null : call.dismissRecipe,
+              child: Text(
+                call.addedIngredients == null ? 'Пропустить' : 'Закрыть',
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _ingredient(EvaCallIngredient item) {
+    final amount = call.shoppingAmount(item);
+    final existing = amount == null
+        ? ''
+        : amount.isEmpty
+        ? 'Уже в списке'
+        : 'Уже в списке · $amount';
+    final conflict = amount != null && amount.trim() != item.amount.trim();
+    return CheckboxListTile(
+      contentPadding: EdgeInsets.zero,
+      title: Text(item.name),
+      subtitle: Text(
+        [
+          item.amount,
+          if (amount != null) existing,
+          if (conflict) 'Количество отличается от рецепта',
+        ].join('\n'),
+      ),
+      value: call.ingredientSelected(item),
+      onChanged:
+          call.canChangeIngredients &&
+              amount == null &&
+              call.addedIngredients == null
+          ? (value) => call.selectIngredient(item, value == true)
+          : null,
     );
   }
 }

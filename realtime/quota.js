@@ -5,7 +5,7 @@ const LEASE_GRACE_MS = 15_000;
 
 export function createVoiceQuota(
   transact,
-  { maxCallMs = 300_000, userDailyMs = 600_000, poolDailyMs, pilotTotalMs, pilotEndsAtMs, now = Date.now },
+  { maxCallMs = 300_000, userDailyMs = 600_000, poolDailyMs, pilotTotalMs, pilotEndsAtMs, unlimitedUid, now = Date.now },
 ) {
   if (![poolDailyMs, pilotTotalMs, pilotEndsAtMs].every(Number.isSafeInteger)) {
     throw new Error("invalid_voice_quota");
@@ -14,7 +14,8 @@ export function createVoiceQuota(
   const pilot = "pilot-total";
 
   return {
-    async reserve(uid) {
+    async reserve(uid, { extendedSession = false } = {}) {
+      const unlimited = Boolean(unlimitedUid) && uid === unlimitedUid;
       if (pilotEndsAtMs - now() < 1_000) return { code: "pilot_closed" };
       const account = createHash("sha256").update(uid).digest("hex");
       const sessionId = randomUUID();
@@ -28,12 +29,13 @@ export function createVoiceQuota(
         const day = Math.floor(started / DAY_MS);
         const user = "user-" + day + "-" + account;
         const pool = "pool-" + day;
-        const limits = [[user, userDailyMs], [pool, poolDailyMs], [pilot, pilotTotalMs]];
+        const limits = unlimited ? [] : [[user, userDailyMs], [pool, poolDailyMs], [pilot, pilotTotalMs]];
         const [active, ...budgets] = await transaction.read(lock, ...limits.map(([reference]) => reference));
         if ((active?.expiresAtMs ?? 0) > started) return { code: "busy" };
 
         const durationMs = Math.min(
-          maxCallMs,
+          // Older Android builds reject durations above five minutes.
+          unlimited && extendedSession ? 600_000 : maxCallMs,
           pilotRemainingMs,
           ...limits.map(([, maximum], index) => maximum - reservedTime(budgets[index])),
         );
@@ -49,6 +51,7 @@ export function createVoiceQuota(
 
         return {
           durationMs,
+          unlimited,
           deadlineMs: started + durationMs,
           deadlineCode: durationMs === pilotRemainingMs ? "pilot_closed" : "time_limit",
           async release() {

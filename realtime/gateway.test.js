@@ -329,3 +329,48 @@ test("Gemini setup, PCM duration, binary JSON, and interruption work over the An
   });
   assert.equal(JSON.stringify(entry).includes("PHI"), false);
 });
+
+test("context is scoped to the call and proposals never mutate shopping data", testOptions, async t => {
+  const h = await harness(t, { provider: "gemini", notes: { read: async () => null } });
+  const { socket, next } = h.connect("pilot", {
+    "X-Eva-Call-Tools": "1", "X-Eva-Call-Notes": "1", "X-Eva-Context": "care,unknown",
+  });
+  assert.equal((await next()).type, "ready");
+  const { setup } = await h.upstreamMessage();
+  const definitions = setup.tools[0].functionDeclarations;
+  assert.deepEqual(definitions[0].parameters.properties.topic.enum, ["care"]);
+  const invoke = (id, name, args) => h.fromProvider({ toolCall: { functionCalls: [{ id, name, args }] } });
+  const result = async () => (await h.upstreamMessage()).toolResponse.functionResponses[0].response;
+  invoke("1", "get_eva_context", { topic: "health" });
+  assert.equal((await result()).status, "not_allowed");
+  invoke("2", "get_eva_context", { topic: "care" });
+  const request = await next();
+  assert.equal(request.topic, "care");
+  socket.send(JSON.stringify({ type: "context_result", id: request.id, text: "sample-shelf" }));
+  assert.equal((await result()).data.text, "sample-shelf");
+  const items = [{ name: "Томаты", amount: "200 г", category: "Овощи" }];
+  invoke("3", "show_eva_recipe", { title: "Салат", servings: 1, items });
+  assert.deepEqual((await next()).items, items);
+  assert.equal((await result()).shoppingListChanged, false);
+  invoke("4", "record_eva_cosmetics", { items: ["Марка — бальзам", "марка — бальзам"] });
+  assert.deepEqual(await next(), { type: "cosmetics", items: ["Марка — бальзам"] });
+  assert.equal((await result()).status, "noted");
+  socket.send(JSON.stringify({ type: "end" }));
+  await once(socket, "close");
+  assert.doesNotMatch(JSON.stringify(h.reports), /sample-shelf|Томаты|бальзам/);
+});
+
+test("recipe alone is available without either consent", testOptions, async t => {
+  const h = await harness(t, { provider: "gemini" });
+  const { next } = h.connect("pilot", { "X-Eva-Call-Tools": "1" });
+  assert.equal((await next()).type, "ready");
+  assert.deepEqual(h.sessionConfig.tools[0].functionDeclarations.map(x => x.name), ["show_eva_recipe"]);
+  h.fromProvider({ toolCall: { functionCalls: [
+    { id: "1", name: "record_eva_cosmetics", args: { items: ["sample"] } },
+    { id: "2", name: "show_eva_recipe", args: { items: [] } },
+  ] } });
+  await h.upstreamMessage();
+  for (const status of ["not_allowed", "invalid_recipe"]) {
+    assert.equal((await h.upstreamMessage()).toolResponse.functionResponses[0].response.status, status);
+  }
+});

@@ -31,9 +31,25 @@ void main() {
     expect(find.text('Как позвонить Еве'), findsOneWidget);
     expect(find.textContaining('30 минут в месяц'), findsOneWidget);
     expect(find.textContaining('эти запросы до 55 дней'), findsOneWidget);
+    await tester.ensureVisible(find.text('Понятно'));
     await tester.tap(find.text('Понятно'));
     await tester.pumpAndSettle();
     expect(tester.widget<SwitchListTile>(consent).value, isFalse);
+    final picker = find.text('Что учитывать');
+    await tester.ensureVisible(picker);
+    await tester.tap(picker);
+    await tester.pumpAndSettle();
+    expect(find.byType(CheckboxListTile), findsNWidgets(3));
+    for (final checkbox in tester.widgetList<CheckboxListTile>(
+      find.byType(CheckboxListTile),
+    )) {
+      expect(checkbox.value, isFalse);
+    }
+    await tester.ensureVisible(find.text('Косметолог'));
+    await tester.tap(find.text('Косметолог'));
+    await tester.pumpAndSettle();
+    expect(tester.widget<SwitchListTile>(consent).value, isFalse);
+    await tester.ensureVisible(find.text('Подготовить итоги разговора'));
     await tester.tap(find.text('Подготовить итоги разговора'));
     await tester.pumpAndSettle();
     expect(tester.widget<SwitchListTile>(consent).value, isTrue);

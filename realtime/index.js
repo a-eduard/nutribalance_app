@@ -17,8 +17,8 @@ function readProvider(env) {
       if (!apiKey) throw new Error("missing_gemini_api_key");
       const model = env.GEMINI_LIVE_MODEL;
       const voice = env.GEMINI_LIVE_VOICE;
-      return ({ transcriptConsent, previousNote }) =>
-        openGeminiProvider({ apiKey, model, voice, transcriptConsent, previousNote });
+      return ({ transcriptConsent, previousNote, toolsEnabled, contextTopics }) =>
+        openGeminiProvider({ apiKey, model, voice, transcriptConsent, previousNote, toolsEnabled, contextTopics });
     }
     case "yandex": {
       const folder = env.YANDEX_FOLDER_ID;
@@ -41,6 +41,8 @@ function readConfig(env) {
   const projectId = env.FIREBASE_PROJECT_ID;
   const accounts = new Set((env.EVA_LIVE_PILOT_UIDS || "").split(",").map((uid) => uid.trim()).filter(Boolean));
   if (!projectId || !accounts.size) throw new Error("incomplete_pilot_configuration");
+  const unlimitedUid = env.EVA_LIVE_UNLIMITED_UID?.trim();
+  if (unlimitedUid && !accounts.has(unlimitedUid)) throw new Error("invalid_unlimited_account");
   const pilotEnd = env.EVA_LIVE_PILOT_ENDS_AT;
   const pilotEndsAtMs = Date.parse(pilotEnd);
   if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/.test(pilotEnd ?? "") ||
@@ -49,6 +51,7 @@ function readConfig(env) {
     enabled,
     port,
     accounts,
+    unlimitedUid,
     projectId,
     quotaBucket: env.EVA_LIVE_PILOT_QUOTA_BUCKET,
     notesKey: !env.EVA_LIVE_PROVIDER || env.EVA_LIVE_PROVIDER === "gemini" ? env.GEMINI_API_KEY : undefined,
@@ -81,7 +84,7 @@ function listen() {
     enabled, port, projectId, accounts, requireAppCheck, poolDailyMs, pilotTotalMs, pilotEndsAtMs, quotaBucket,
   } = configuration;
   const app = enabled ? initializeApp({ projectId }) : undefined;
-  const limits = { poolDailyMs, pilotTotalMs, pilotEndsAtMs };
+  const limits = { poolDailyMs, pilotTotalMs, pilotEndsAtMs, unlimitedUid: configuration.unlimitedUid };
   let quota;
   let notes;
   if (enabled && quotaBucket) {

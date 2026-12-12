@@ -8,6 +8,10 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:record/record.dart';
 
+import 'eva_call_data.dart';
+
+enum EvaCallTopic { food, care, health }
+
 enum EvaLiveVoicePhase {
   idle,
   connecting,
@@ -69,10 +73,24 @@ class EvaLiveVoiceController extends ChangeNotifier {
   Timer? _noteTimer;
   String? _ownerUid;
   String? _pendingDraft;
+  Set<EvaCallTopic> _topics = const {};
+  final _contextRequests = <String>{};
+  final _cosmetics = <String, String>{};
+
+  EvaCallRecipe? recipe;
+  final _selectedIngredients = <String>{};
+  Map<String, String>? _shoppingAmounts;
+  bool checkingIngredients = false;
+  bool addingIngredients = false;
+  bool keepAmounts = false;
+  bool shoppingLookupFailed = false;
+  String? shoppingError;
+  int? addedIngredients;
   int _generation = 0;
   bool _withNotes = false;
   bool _disposed = false;
   bool muted = false;
+  bool unlimited = false;
   int remainingSeconds = 0;
   String? noteDraft;
   String? noteError;
@@ -90,6 +108,7 @@ class EvaLiveVoiceController extends ChangeNotifier {
   bool get canStart =>
       !_disposed &&
       _cleanup == null &&
+      !addingIngredients &&
       noteDraft == null &&
       (phase == EvaLiveVoicePhase.idle || phase == EvaLiveVoicePhase.ended);
 
@@ -99,7 +118,10 @@ class EvaLiveVoiceController extends ChangeNotifier {
     if (!_disposed) notifyListeners();
   }
 
-  Future<void> start({bool withNotes = false}) async {
+  Future<void> start({
+    bool withNotes = false,
+    Set<EvaCallTopic> topics = const {},
+  }) async {
     if (!canStart) return;
     final generation = ++_generation;
     phase = EvaLiveVoicePhase.connecting;
@@ -107,7 +129,13 @@ class EvaLiveVoiceController extends ChangeNotifier {
     notice = null;
     noteError = null;
     muted = false;
+    unlimited = false;
     _withNotes = withNotes;
+    _topics = Set.unmodifiable(topics);
+    _contextRequests.clear();
+    _cosmetics.clear();
+    _clearRecipe();
+
     _audioCleanup = null;
     _pendingDraft = null;
     _update();
@@ -141,6 +169,10 @@ class EvaLiveVoiceController extends ChangeNotifier {
         return;
       }
       if (withNotes) headers['X-Eva-Call-Notes'] = '1';
+      headers['X-Eva-Call-Tools'] = '1';
+      if (_topics.isNotEmpty) {
+        headers['X-Eva-Context'] = _topics.map((topic) => topic.name).join(',');
+      }
       if (!_current(generation)) return;
 
       final client = HttpClient()
@@ -195,7 +227,9 @@ class EvaLiveVoiceController extends ChangeNotifier {
           duration.inSeconds + 1,
         );
         if (remaining.inMilliseconds <= 0) {
-          unawaited(end('Разговор завершён по времени.'));
+          unawaited(
+            _end(reason: 'Разговор завершён по времени.', keepRecipe: true),
+          );
         } else {
           _update();
         }
@@ -230,6 +264,7 @@ class EvaLiveVoiceController extends ChangeNotifier {
   static String _handshakeMessage(int? status) => switch (status) {
     401 => 'Войдите в аккаунт ещё раз.',
     403 => 'Голосовой режим пока недоступен для этого аккаунта.',
+    410 => 'Закрытый пилот завершён.',
     409 => 'У вас уже открыт разговор с Евой.',
     429 => 'Лимит голосовых разговоров исчерпан.',
     _ => 'Не удалось подключиться. Проверьте интернет и попробуйте снова.',
@@ -257,13 +292,14 @@ class EvaLiveVoiceController extends ChangeNotifier {
     switch (decoded['type']) {
       case 'ready':
         final duration = decoded['durationMs'];
+        unlimited = decoded['unlimited'] == true;
         final ready = _ready;
         if (ready != null && !ready.isCompleted) {
           ready.complete(
             decoded['sampleRate'] == _sampleRate &&
                     duration is int &&
                     duration > 0 &&
-                    duration <= 300000
+                    duration <= (unlimited ? 600000 : 300000)
                 ? duration
                 : null,
           );
@@ -290,8 +326,22 @@ class EvaLiveVoiceController extends ChangeNotifier {
             remainingSeconds = (left / 1000).ceil();
           }
         }
+      case 'context_request':
+        if (active && _ownsCallAccount) {
+          unawaited(_answerContext(decoded, generation));
+        }
+      case 'recipe':
+        if (active && _ownsCallAccount) _offerRecipe(decoded);
+      case 'cosmetics':
+        if (_withNotes &&
+            _ownsCallAccount &&
+            (active || phase == EvaLiveVoicePhase.summarizing)) {
+          _collectCosmetics(decoded['items']);
+        }
       case 'note_draft':
-        if (phase == EvaLiveVoicePhase.summarizing && _withNotes && _ownsNote) {
+        if (phase == EvaLiveVoicePhase.summarizing &&
+            _withNotes &&
+            _ownsCallAccount) {
           _pendingDraft ??= normalizeEvaLiveVoiceNote(decoded['text']);
         }
       case 'note_unavailable':
@@ -300,12 +350,18 @@ class EvaLiveVoiceController extends ChangeNotifier {
         if (phase == EvaLiveVoicePhase.summarizing) {
           unawaited(_completeNote());
         } else {
-          unawaited(end(_endMessage(decoded['code'])));
+          final code = decoded['code'];
+          unawaited(
+            _end(
+              reason: code == 'client_closed' ? null : _endMessage(code),
+              keepRecipe: code == 'client_closed' || code == 'time_limit',
+            ),
+          );
         }
       case 'error':
         unawaited(
           phase == EvaLiveVoicePhase.summarizing
-              ? end('Не удалось подготовить итоги разговора.')
+              ? _completeNote()
               : end(_endMessage(decoded['code'])),
         );
     }
@@ -313,12 +369,206 @@ class EvaLiveVoiceController extends ChangeNotifier {
   }
 
   static String _endMessage(Object? code) => switch (code) {
-    'time_limit' => 'Разговор завершён по времени.',
+    'time_limit' => 'Сеанс завершён. Можно позвонить снова.',
+    'pilot_closed' => 'Закрытый пилот завершён.',
     'quota' => 'Лимит голосовых разговоров исчерпан.',
     'busy' => 'У вас уже открыт разговор с Евой.',
     'disabled' => 'Голосовой режим сейчас недоступен.',
     _ => 'Связь прервалась. Можно попробовать снова или вернуться в чат.',
   };
+
+  Future<void> _answerContext(
+    Map<String, dynamic> event,
+    int generation,
+  ) async {
+    final id = event['id'];
+    if (id is! String ||
+        id.isEmpty ||
+        id.length > 256 ||
+        _contextRequests.length >= 64 ||
+        !_contextRequests.add(id)) {
+      return;
+    }
+    final uid = _ownerUid!;
+    final topic = event['topic'];
+    String? text;
+    if (_topics.any((allowed) => allowed.name == topic)) {
+      try {
+        final source = await loadEvaCallContext(
+          uid,
+          topic as String,
+        ).timeout(const Duration(seconds: 4));
+        if (source != null && source.trim().isNotEmpty) {
+          text = String.fromCharCodes(source.runes.take(4500));
+        }
+      } catch (_) {
+        // The gateway receives null whenever the allowed source is unavailable.
+      }
+    }
+    final socket = _socket;
+    if (!_current(generation) ||
+        !active ||
+        !_ownsCallAccount ||
+        socket?.readyState != WebSocket.open) {
+      return;
+    }
+    try {
+      socket!.add(
+        jsonEncode({'type': 'context_result', 'id': id, 'text': text}),
+      );
+    } on StateError {
+      _disconnected(generation);
+    }
+  }
+
+  void _offerRecipe(Map<String, dynamic> event) {
+    final next = EvaCallRecipe.fromEvent(event);
+    if (next == null || recipe?.signature == next.signature) return;
+    recipe = next;
+    keepAmounts = false;
+    _selectedIngredients
+      ..clear()
+      ..addAll(next.ingredients.map((item) => item.key));
+    _shoppingAmounts = null;
+    shoppingError = null;
+    shoppingLookupFailed = false;
+    addedIngredients = null;
+    checkingIngredients = true;
+    unawaited(retryShoppingLookup());
+  }
+
+  void _clearRecipe() {
+    recipe = null;
+    _selectedIngredients.clear();
+    _shoppingAmounts = null;
+    shoppingError = null;
+    shoppingLookupFailed = false;
+    checkingIngredients = false;
+    addedIngredients = null;
+  }
+
+  void dismissRecipe() {
+    _clearRecipe();
+    _update();
+  }
+
+  String? shoppingAmount(EvaCallIngredient item) => _shoppingAmounts?[item.key];
+
+  bool ingredientSelected(EvaCallIngredient item) =>
+      _selectedIngredients.contains(item.key) && shoppingAmount(item) == null;
+
+  bool get canChangeIngredients =>
+      !addingIngredients && !checkingIngredients && _shoppingAmounts != null;
+
+  void selectIngredient(EvaCallIngredient item, bool selected) {
+    if (!canChangeIngredients ||
+        shoppingAmount(item) != null ||
+        recipe?.ingredients.contains(item) != true) {
+      return;
+    }
+    if (selected) {
+      _selectedIngredients.add(item.key);
+    } else {
+      _selectedIngredients.remove(item.key);
+    }
+    _update();
+  }
+
+  bool get hasAmountConflict =>
+      recipe?.ingredients.any((item) {
+        final current = shoppingAmount(item);
+        return current != null && current.trim() != item.amount.trim();
+      }) ??
+      false;
+
+  void confirmAmounts(bool value) {
+    keepAmounts = value;
+    _update();
+  }
+
+  bool get canAddIngredients =>
+      canChangeIngredients &&
+      (!hasAmountConflict || keepAmounts) &&
+      addedIngredients == null &&
+      (recipe?.ingredients.any(ingredientSelected) ?? false);
+
+  bool get canOpenShoppingList =>
+      phase == EvaLiveVoicePhase.ended &&
+      _ownsCallAccount &&
+      (addedIngredients != null ||
+          (recipe?.ingredients.any((item) => shoppingAmount(item) != null) ??
+              false));
+
+  Future<void> retryShoppingLookup() async {
+    final shown = recipe;
+    if (shown == null || !_ownsCallAccount) return;
+    final uid = _ownerUid!;
+    checkingIngredients = true;
+    shoppingLookupFailed = false;
+    shoppingError = null;
+    _update();
+    try {
+      final amounts = await loadEvaCallShoppingAmounts(uid);
+      if (identical(recipe, shown) && _ownsCallAccount) {
+        _shoppingAmounts = amounts;
+      }
+    } catch (_) {
+      if (identical(recipe, shown) && _ownsCallAccount) {
+        shoppingLookupFailed = true;
+        shoppingError =
+            'Не удалось сверить список покупок. Проверьте соединение и повторите.';
+      }
+    } finally {
+      if (identical(recipe, shown) && _ownsCallAccount) {
+        checkingIngredients = false;
+        _update();
+      }
+    }
+  }
+
+  Future<void> addSelectedIngredients() async {
+    final shown = recipe;
+    if (shown == null || !canAddIngredients || !_ownsCallAccount) return;
+    final uid = _ownerUid!;
+    final selected = shown.ingredients
+        .where(ingredientSelected)
+        .map((item) => item.toShoppingItem())
+        .toList();
+    addingIngredients = true;
+    shoppingError = null;
+    _update();
+    try {
+      final added = await addEvaCallIngredients(uid, selected);
+      if (identical(recipe, shown) && _ownsCallAccount) {
+        addedIngredients = added;
+      }
+    } catch (_) {
+      if (identical(recipe, shown) && _ownsCallAccount) {
+        shoppingError =
+            'Добавление не подтверждено. Проверьте соединение и повторите.';
+      }
+    } finally {
+      addingIngredients = false;
+      if (recipe != null && _ownerUid == uid && _ownsCallAccount) {
+        if (addedIngredients != null || !identical(recipe, shown)) {
+          unawaited(retryShoppingLookup());
+        } else {
+          _update();
+        }
+      } else {
+        _update();
+      }
+    }
+  }
+
+  void _collectCosmetics(Object? items) {
+    if (items is! List || items.length > 8) return;
+    for (final item in items) {
+      final name = _recipeField(item, 180);
+      if (_cosmetics.length == 8) break;
+      if (name != null) _cosmetics.putIfAbsent(_shoppingKey(name), () => name);
+    }
+  }
 
   Future<void> _writeAudio(Uint8List pcm, int generation) async {
     try {
@@ -453,8 +703,13 @@ class EvaLiveVoiceController extends ChangeNotifier {
   Future<void> finishCall() async {
     if (!active) return;
     final socket = _socket;
-    if (!_withNotes || !_ownsNote || socket?.readyState != WebSocket.open) {
-      await end();
+    if (!_withNotes || !_ownsCallAccount) {
+      await _end(keepRecipe: _ownsCallAccount);
+      return;
+    }
+    if (socket?.readyState != WebSocket.open) {
+      phase = EvaLiveVoicePhase.summarizing;
+      await _completeNote();
       return;
     }
     phase = EvaLiveVoicePhase.summarizing;
@@ -473,15 +728,20 @@ class EvaLiveVoiceController extends ChangeNotifier {
     }
   }
 
-  bool get _ownsNote =>
-      _ownerUid != null && FirebaseAuth.instance.currentUser?.uid == _ownerUid;
+  bool get _ownsCallAccount =>
+      !_disposed &&
+      _ownerUid != null &&
+      FirebaseAuth.instance.currentUser?.uid == _ownerUid;
 
   Future<void> _completeNote() {
     if (phase != EvaLiveVoicePhase.summarizing) return Future.value();
-    final draft = _ownsNote ? _pendingDraft : null;
+    final draft = _ownsCallAccount
+        ? mergeEvaLiveVoiceNote(_pendingDraft, _cosmetics.values)
+        : null;
     return _end(
       reason: draft != null ? null : 'Не удалось подготовить итоги разговора.',
       draft: draft,
+      keepRecipe: true,
     );
   }
 
@@ -501,7 +761,15 @@ class EvaLiveVoiceController extends ChangeNotifier {
 
   Future<void> end([String? reason]) => _end(reason: reason);
 
-  Future<void> _end({String? reason, String? draft}) {
+  Future<void> discardNote() => _end(keepRecipe: true);
+
+  Future<void> _end({String? reason, String? draft, bool keepRecipe = false}) {
+    _topics = const {};
+    _contextRequests.clear();
+    _cosmetics.clear();
+    if (!keepRecipe) {
+      _clearRecipe();
+    }
     final discardDraft = draft == null && (noteDraft != null || savingNote);
     if (discardDraft) {
       _generation++;
@@ -518,7 +786,10 @@ class EvaLiveVoiceController extends ChangeNotifier {
         active ||
         phase == EvaLiveVoicePhase.connecting ||
         phase == EvaLiveVoicePhase.summarizing;
-    if (!ending) return Future.value();
+    if (!ending) {
+      _update();
+      return Future.value();
+    }
     _generation++;
     phase = EvaLiveVoicePhase.ended;
     notice = reason;
@@ -562,7 +833,7 @@ class EvaLiveVoiceController extends ChangeNotifier {
   Future<void> saveNote(String raw) async {
     final text = normalizeEvaLiveVoiceNote(raw);
     if (savingNote || noteDraft == null || text == null) return;
-    if (!_ownsNote) {
+    if (!_ownsCallAccount) {
       await end('Сессия аккаунта завершилась.');
       return;
     }
@@ -575,24 +846,24 @@ class EvaLiveVoiceController extends ChangeNotifier {
     _noteClient = client;
     try {
       final headers = await _credentials(user);
-      if (!_current(generation) || !_ownsNote) return;
+      if (!_current(generation) || !_ownsCallAccount) return;
       final request = await client
           .putUrl(endpoint.replace(scheme: 'https', path: '/voice/note'))
           .timeout(const Duration(seconds: 8));
       request.followRedirects = false;
       request.headers.contentType = ContentType.json;
       headers.forEach(request.headers.set);
-      if (!_current(generation) || !_ownsNote) return;
+      if (!_current(generation) || !_ownsCallAccount) return;
       request.add(utf8.encode(jsonEncode({'text': text})));
       final result = await request.close().timeout(const Duration(seconds: 10));
-      if (!_current(generation) || !_ownsNote) return;
+      if (!_current(generation) || !_ownsCallAccount) return;
       if (result.statusCode != HttpStatus.noContent) {
         throw StateError('Note was not saved');
       }
       noteDraft = null;
       notice = 'Итоги сохранены.';
     } catch (_) {
-      if (_current(generation) && _ownsNote) {
+      if (_current(generation) && _ownsCallAccount) {
         noteError = 'Не удалось сохранить итоги. Попробуйте ещё раз.';
       }
     } finally {
@@ -625,6 +896,81 @@ class EvaLiveVoiceController extends ChangeNotifier {
     unawaited(end().whenComplete(() => _quiet(_recorder.dispose)));
     super.dispose();
   }
+}
+
+String _shoppingKey(String value) =>
+    value.trim().replaceAll(RegExp(r'\s+'), ' ').toLowerCase();
+
+String? _recipeField(Object? raw, int limit) {
+  if (raw is! String) return null;
+  final value = raw.trim().replaceAll(RegExp(r'\s+'), ' ');
+  if (value.isEmpty ||
+      value.runes.length > limit ||
+      RegExp(r'[\x00-\x1F\x7F]').hasMatch(value)) {
+    return null;
+  }
+  return value;
+}
+
+class EvaCallIngredient {
+  const EvaCallIngredient(this.name, this.amount, this.category);
+  final String name;
+  final String amount;
+  final String category;
+  String get key => _shoppingKey(name);
+  Map<String, String> toShoppingItem() => {
+    'name': name,
+    'amount': amount,
+    'category': category,
+  };
+}
+
+class EvaCallRecipe {
+  EvaCallRecipe(this.title, this.servings, this.ingredients);
+  final String title;
+  final int servings;
+  final List<EvaCallIngredient> ingredients;
+  String get signature => jsonEncode([
+    title,
+    servings,
+    ...ingredients.map((item) => item.toShoppingItem()),
+  ]);
+
+  static EvaCallRecipe? fromEvent(Map<String, dynamic> event) {
+    final title = _recipeField(event['title'], 120);
+    final servings = event['servings'];
+    final items = event['items'];
+    if (title == null ||
+        servings is! int ||
+        servings < 1 ||
+        servings > 100 ||
+        items is! List ||
+        items.isEmpty ||
+        items.length > 20) {
+      return null;
+    }
+    final result = <String, EvaCallIngredient>{};
+    for (final item in items) {
+      if (item is! Map) return null;
+      final name = _recipeField(item['name'], 120);
+      final amount = _recipeField(item['amount'], 80);
+      final category = _recipeField(item['category'], 80);
+      if (name == null || amount == null || category == null) return null;
+      final ingredient = EvaCallIngredient(name, amount, category);
+      result.putIfAbsent(ingredient.key, () => ingredient);
+    }
+    return EvaCallRecipe(
+      title,
+      servings,
+      result.values.toList(growable: false),
+    );
+  }
+}
+
+String? mergeEvaLiveVoiceNote(String? summary, Iterable<String> cosmetics) {
+  if (cosmetics.isEmpty) return summary;
+  final list = cosmetics.map((name) => '• $name').join('\n');
+  return [if (summary != null) summary, 'Что купить\n$list'].join('\n\n');
 }
 
 const evaLiveVoiceNoteLimit = 800;

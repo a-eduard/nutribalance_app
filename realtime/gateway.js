@@ -2,6 +2,7 @@ import { createServer } from "node:http";
 import WebSocket, { WebSocketServer } from "ws";
 import { SAMPLE_RATE } from "./settings.js";
 import { NOTE_TIMEOUT_MS, noteText } from "./notes.js";
+import { callToolsOptions, createLiveTools } from "./live-tools.js";
 
 const MAX_INPUT_BYTES = 32 * 1024;
 const MAX_BUFFERED_BYTES = 192 * 1024;
@@ -119,7 +120,8 @@ export function createGateway({
       if (!result?.uid) {
         return rejectUpgrade(socket, result.status, result.reason);
       }
-      lease = await quota.reserve(result.uid);
+      const options = callToolsOptions(request.headers);
+      lease = await quota.reserve(result.uid, { extendedSession: options.toolsEnabled });
       if (socket.destroyed || stopping) return;
       if (lease.code === "busy") return rejectUpgrade(socket, 409, "Conflict");
       if (lease.code === "quota") return rejectUpgrade(socket, 429, "Too Many Requests");
@@ -127,7 +129,8 @@ export function createGateway({
       peers.handleUpgrade(request, socket, head, (client) => {
         const granted = lease;
         lease = undefined;
-        startSession(client, granted, result.uid, request.headers["x-eva-call-notes"] === "1");
+        startSession(client, granted, result.uid, request.headers["x-eva-call-notes"] === "1",
+          options);
       });
     } catch {
       report("admission_failed");
@@ -140,7 +143,7 @@ export function createGateway({
     }
   }
 
-  function startSession(client, lease, uid, consent) {
+  function startSession(client, lease, uid, consent, toolOptions) {
     const started = now();
     let provider;
     let ended = false;
@@ -169,6 +172,15 @@ export function createGateway({
       client.ping();
     }, HEARTBEAT_MS);
     const sendProvider = (event) => checkedSend(provider.socket, JSON.stringify(event));
+    const tools = toolOptions.toolsEnabled ? createLiveTools({
+      contextTopics: toolOptions.contextTopics,
+      cosmeticsEnabled: noteRequested,
+      sendToClient: sendEvent,
+      sendToProvider(event) {
+        if (ended || ending || stopAtDeadline()) return;
+        if (!sendProvider(event)) finish("error", "disconnected");
+      },
+    }) : null;
 
     client.on("pong", () => { alive = true; });
     client.on("close", () => finish("ended", "client_closed"));
@@ -176,7 +188,9 @@ export function createGateway({
     client.on("message", (data, binary) => {
       if (ended || ending || stopAtDeadline()) return;
       if (!binary) {
-        if (parseJson(data)?.type === "end") void endCall();
+        const message = parseJson(data);
+        if (message?.type === "end") void endCall();
+        else if (message?.type === "context_result" && tools) tools.acceptContext(message);
         else finish("error", "invalid_audio");
         return;
       }
@@ -203,7 +217,7 @@ export function createGateway({
       const previousNote = notes ? await loadNote() : null;
       if (ended || ending || stopAtDeadline()) return;
       try {
-        provider = openProvider({ transcriptConsent: noteRequested, previousNote });
+        provider = openProvider({ transcriptConsent: noteRequested, previousNote, ...toolOptions });
         const providerLost = () => { if (!ending) finish("error", "provider_unavailable"); };
         provider.socket.on("error", providerLost);
         provider.socket.on("close", providerLost);
@@ -243,6 +257,7 @@ export function createGateway({
     async function endCall() {
       if (!noteRequested) return finish("ended", "client_closed");
       ending = true;
+      tools?.close();
       clearTimeout(connectTimer);
       clearTimeout(warningTimer);
       provider?.socket?.terminate();
@@ -277,12 +292,18 @@ export function createGateway({
         if (event.type !== "ready") return;
         ready = true;
         clearTimeout(connectTimer);
-        sendEvent("ready", { sampleRate: SAMPLE_RATE, durationMs: Math.max(0, lease.deadlineMs - now()) });
+        sendEvent("ready", { ...(lease.unlimited ? { unlimited: true } : {}), sampleRate: SAMPLE_RATE, durationMs: Math.max(0, lease.deadlineMs - now()) });
       } else if (event.type === "audio") {
         if (event.pcm.length % 2 !== 0) return finish("error", "provider_unavailable");
         if (!event.pcm.length) return;
         if (!checkedSend(client, event.pcm, true)) return finish("error", "disconnected");
         outputPcmSamples += event.pcm.length / 2;
+      } else if (event.type === "connection_ending") {
+        finish("ended", "time_limit");
+      } else if (event.type === "tool_calls") {
+        if (!tools?.handleCalls(event.calls)) finish("error", "provider_unavailable");
+      } else if (event.type === "tool_cancelled") {
+        tools?.cancel(event.ids);
       } else if (event.type !== "ready") {
         sendEvent(event.type);
       }
@@ -295,6 +316,7 @@ export function createGateway({
     function finish(type, code) {
       if (ended) return;
       ended = true;
+      tools?.close();
       noteAbort.abort();
       active.delete(finishOnShutdown);
       clearTimeout(connectTimer);
@@ -319,6 +341,7 @@ export function createGateway({
         inputAudioMs: inputPcmSamples * 1000 / SAMPLE_RATE,
         outputAudioMs: outputPcmSamples * 1000 / SAMPLE_RATE,
         geminiUsage: provider?.usage?.(),
+        ...tools?.metrics(),
       });
       safeClose(() => lease.release(), report);
     }

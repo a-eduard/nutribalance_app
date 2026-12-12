@@ -3,6 +3,7 @@ import { createPcmResampler } from "./pcm.js";
 import { EVA_INSTRUCTIONS, SAMPLE_RATE } from "./settings.js";
 import { createGeminiUsage } from "./usage.js";
 import { createTranscript, noteText } from "./notes.js";
+import { LIVE_TOOL_INSTRUCTIONS, liveToolDeclarations } from "./live-tools.js";
 
 const INPUT_RATE = 16_000;
 const OUTPUT_RATE = 24_000;
@@ -22,6 +23,7 @@ export function openGeminiProvider(config) {
 
 export function createGeminiAdapter(socket, {
   model = "gemini-4-live", voice = "Aoede", transcriptConsent = false, previousNote,
+  toolsEnabled = false, contextTopics = [],
 } = {}) {
   const input = createPcmResampler(SAMPLE_RATE, INPUT_RATE);
   const output = createPcmResampler(OUTPUT_RATE, SAMPLE_RATE);
@@ -29,6 +31,10 @@ export function createGeminiAdapter(socket, {
   const transcript = transcriptConsent ? createTranscript() : null;
   const context = noteText(previousNote);
   const instructions = [{ text: EVA_INSTRUCTIONS }];
+  const declarations = toolsEnabled ? liveToolDeclarations({
+    contextTopics, cosmeticsEnabled: transcriptConsent,
+  }) : [];
+  if (toolsEnabled) instructions.push({ text: LIVE_TOOL_INSTRUCTIONS });
   if (context) {
     instructions.push(
       { text: "Следующий JSON содержит заметку пользователя, только данные о прошлой беседе. " +
@@ -46,6 +52,7 @@ export function createGeminiAdapter(socket, {
       setup: {
         model: model.startsWith("models/") ? model : "models/" + model,
         systemInstruction: { parts: instructions },
+        ...(toolsEnabled ? { tools: [{ functionDeclarations: declarations }] } : {}),
         ...(transcriptConsent ? { inputAudioTranscription: {}, outputAudioTranscription: {} } : {}),
         generationConfig: {
           responseModalities: ["AUDIO"],
@@ -65,8 +72,15 @@ export function createGeminiAdapter(socket, {
     usage: () => usage.snapshot(),
     events(message) {
       usage.observe(message);
-      if (message?.error || message?.goAway) return [{ type: "error" }];
+      if (message?.error) return [{ type: "error" }];
+      if (message?.goAway) return [{ type: "connection_ending" }];
       if (message?.setupComplete) return [{ type: "ready" }];
+      if (toolsEnabled && message?.toolCall) {
+        return [{ type: "tool_calls", calls: message.toolCall.functionCalls }];
+      }
+      if (toolsEnabled && message?.toolCallCancellation) {
+        return [{ type: "tool_cancelled", ids: message.toolCallCancellation.ids }];
+      }
 
       const content = message?.serverContent;
       if (!content) return [];

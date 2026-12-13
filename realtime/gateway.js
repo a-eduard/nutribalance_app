@@ -84,11 +84,13 @@ export function createGateway({
     if (Number(request.headers["content-length"]) > MAX_NOTE_REQUEST_BYTES) return respond(413);
     pendingNotes++;
     try {
-      const { uid, status } = await identify(request);
+      const { uid, status, proUntilMs } = await identify(request);
       if (!uid) return respond(status);
+      if (now() >= proUntilMs) return respond(402);
       if (reading) {
         const text = noteText(await notes.read(uid));
         if (now() >= notes.endsAtMs) return respond(410);
+        if (now() >= proUntilMs) return respond(402);
         if (!text) return respond(204);
         return response.writeHead(200, {
           "Cache-Control": "no-store",
@@ -108,6 +110,7 @@ export function createGateway({
       const text = noteText(parseJson(Buffer.concat(chunks))?.text);
       if (!text) return respond(400);
       if (now() >= notes.endsAtMs) return respond(410);
+      if (now() >= proUntilMs) return respond(402);
       await notes.save(uid, text);
       respond(204);
     } catch {

@@ -6,9 +6,9 @@ const LEASE_GRACE_MS = 15_000;
 
 export function createVoiceQuota(
   transact,
-  { maxCallMs = 300_000, userDailyMs = 600_000, poolDailyMs, pilotTotalMs, pilotEndsAtMs, unlimitedUid, now = Date.now },
+  { maxCallMs = 300_000, userDailyMs = 600_000, proEnabled = false, poolDailyMs, pilotTotalMs, pilotEndsAtMs, unlimitedUid, now = Date.now },
 ) {
-  if (![poolDailyMs, pilotTotalMs, pilotEndsAtMs].every(Number.isSafeInteger)) {
+  if (!proEnabled && ![poolDailyMs, pilotTotalMs, pilotEndsAtMs].every(Number.isSafeInteger)) {
     throw new Error("invalid_voice_quota");
   }
   // A fixed document keeps the pilot's allowance across days and revisions.
@@ -17,14 +17,17 @@ export function createVoiceQuota(
   return {
     async reserve(uid, { extendedSession = false, proUntilMs } = {}) {
       const unlimited = Boolean(unlimitedUid) && uid === unlimitedUid;
-      if (pilotEndsAtMs - now() < 1_000) return { code: "pilot_closed" };
+      if (proEnabled && !unlimited && !Number.isSafeInteger(proUntilMs)) return { code: "pro_required" };
+      if (!proEnabled && pilotEndsAtMs - now() < 1_000) return { code: "pilot_closed" };
       const account = createHash("sha256").update(uid).digest("hex");
       const sessionId = randomUUID();
       const lock = "active-" + account;
+      // Release must update the same per-account object, even after month rollover.
+      const accountKey = proEnabled && !unlimited ? account : undefined;
 
       return transact(async (transaction) => {
         const started = now();
-        const pilotRemainingMs = pilotEndsAtMs - started;
+        const pilotRemainingMs = proEnabled ? Infinity : pilotEndsAtMs - started;
         if (pilotRemainingMs < 1_000) return { code: "pilot_closed" };
         const proRemainingMs = proUntilMs === undefined ? Infinity : proUntilMs - started;
         if (proRemainingMs < 1_000) return { code: "pro_required" };
@@ -34,7 +37,8 @@ export function createVoiceQuota(
           ? ["user-" + day + "-" + account, userDailyMs]
           : ["month-" + new Date(started).toISOString().slice(0, 7) + "-" + account, PRO_MONTHLY_MS];
         const pool = "pool-" + day;
-        const limits = unlimited ? [] : [userBudget, [pool, poolDailyMs], [pilot, pilotTotalMs]];
+        const limits = unlimited ? [] : [userBudget];
+        if (!unlimited && !proEnabled) limits.push([pool, poolDailyMs], [pilot, pilotTotalMs]);
         const [active, ...budgets] = await transaction.read(lock, ...limits.map(([reference]) => reference));
         if ((active?.expiresAtMs ?? 0) > started) return { code: "busy" };
 
@@ -75,10 +79,10 @@ export function createVoiceQuota(
                 }
               }
               releaseTransaction.delete(lock);
-            });
+            }, accountKey);
           },
         };
-      });
+      }, accountKey);
     },
   };
 }

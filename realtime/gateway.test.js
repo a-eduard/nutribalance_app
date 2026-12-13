@@ -422,3 +422,21 @@ test("the gateway denies callers without Pro and forwards the verified expiratio
   assert.equal(h.reservation.proUntilMs, proUntilMs);
   assert.equal(h.opened, 1);
 });
+
+test("production notes stay available for the owner and paid users after the pilot", testOptions, async t => {
+  const h = await harness(t, {
+    authenticate: async token => {
+      if (token === "owner") return { uid: token };
+      if (token === "paid") return { uid: token, proUntilMs: Date.now() + 60_000 };
+      if (token === "expired") return { uid: token, proUntilMs: Date.now() - 1 };
+      return { proRequired: true };
+    },
+    notes: { endsAtMs: Infinity, read: async uid => uid + " note" },
+  });
+  for (const uid of ["owner", "paid"]) {
+    const response = await h.readNote(uid);
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { text: uid + " note" });
+  }
+  for (const uid of ["free", "expired"]) assert.equal((await h.readNote(uid)).status, 402);
+});

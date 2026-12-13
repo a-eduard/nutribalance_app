@@ -7,8 +7,7 @@ const ATTEMPTS = 6;
 
 export function createGcsQuota({ bucket, getAccessToken, fetchRequest = fetch }, options) {
   const target = encodeURIComponent(bucket);
-  const objectUrl = "https://storage.googleapis.com/storage/v1/b/" + target +
-    "/o/" + encodeURIComponent(QUOTA_OBJECT_NAME);
+  const objectBase = "https://storage.googleapis.com/storage/v1/b/" + target + "/o/";
   const uploadUrl = "https://storage.googleapis.com/upload/storage/v1/b/" + target + "/o";
 
   const request = (url, args) => fetchRequest(url, {
@@ -17,7 +16,8 @@ export function createGcsQuota({ bucket, getAccessToken, fetchRequest = fetch },
     signal: AbortSignal.timeout(4_000),
   });
 
-  async function readSnapshot(headers) {
+  async function readSnapshot(headers, objectName) {
+    const objectUrl = objectBase + encodeURIComponent(objectName);
     const metadata = await request(objectUrl + "?fields=generation,size", { headers });
     if (metadata.status === 404) return { generation: "0", records: Object.create(null) };
     if (!metadata.ok) throw new Error("quota_storage_read_failed");
@@ -37,11 +37,12 @@ export function createGcsQuota({ bucket, getAccessToken, fetchRequest = fetch },
     return { generation, records: Object.assign(Object.create(null), records) };
   }
 
-  return createVoiceQuota(async (operation) => {
+  return createVoiceQuota(async (operation, accountKey) => {
+    const objectName = accountKey ? "eva-live-pilot/pro-quota-v1/" + accountKey + ".json" : QUOTA_OBJECT_NAME;
     const headers = { Authorization: "Bearer " + await getAccessToken() };
     for (let attempt = 0; attempt < ATTEMPTS; attempt++) {
       if (attempt) await delay(15 * attempt + Math.random() * 20);
-      const snapshot = await readSnapshot(headers);
+      const snapshot = await readSnapshot(headers, objectName);
       if (!snapshot) continue;
 
       let changed = false;
@@ -62,7 +63,7 @@ export function createGcsQuota({ bucket, getAccessToken, fetchRequest = fetch },
       if (Buffer.byteLength(body) > MAX_STATE_BYTES) throw new Error("quota_storage_state_too_large");
       const query = new URLSearchParams({
         uploadType: "media",
-        name: QUOTA_OBJECT_NAME,
+        name: objectName,
         ifGenerationMatch: snapshot.generation,
       });
       const updated = await request(uploadUrl + "?" + query, {

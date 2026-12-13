@@ -43,12 +43,13 @@ function readConfig(env) {
   const accounts = new Set((env.EVA_LIVE_PILOT_UIDS || "").split(",").map((uid) => uid.trim()).filter(Boolean));
   const proEnabled = env.EVA_LIVE_PRO_ENABLED === "true";
   if (!projectId || (!accounts.size && !proEnabled)) throw new Error("incomplete_pilot_configuration");
+  if (proEnabled && !env.EVA_LIVE_PILOT_QUOTA_BUCKET) throw new Error("missing_pro_quota_bucket");
   const unlimitedUid = env.EVA_LIVE_UNLIMITED_UID?.trim();
   if (unlimitedUid && !accounts.has(unlimitedUid)) throw new Error("invalid_unlimited_account");
   const pilotEnd = env.EVA_LIVE_PILOT_ENDS_AT;
   const pilotEndsAtMs = Date.parse(pilotEnd);
-  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/.test(pilotEnd ?? "") ||
-      !Number.isSafeInteger(pilotEndsAtMs)) throw new Error("invalid_pilot_end");
+  if (!proEnabled && (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/.test(pilotEnd ?? "") ||
+      !Number.isSafeInteger(pilotEndsAtMs))) throw new Error("invalid_pilot_end");
   return {
     enabled,
     port,
@@ -59,9 +60,9 @@ function readConfig(env) {
     quotaBucket: env.EVA_LIVE_PILOT_QUOTA_BUCKET,
     notesKey: !env.EVA_LIVE_PROVIDER || env.EVA_LIVE_PROVIDER === "gemini" ? env.GEMINI_API_KEY : undefined,
     openProvider: readProvider(env),
-    poolDailyMs: readMinutes(env.EVA_LIVE_POOL_DAILY_MINUTES, "invalid_daily_pool_minutes"),
-    pilotTotalMs: readMinutes(env.EVA_LIVE_PILOT_TOTAL_MINUTES, "invalid_pilot_total_minutes"),
-    pilotEndsAtMs,
+    poolDailyMs: proEnabled ? undefined : readMinutes(env.EVA_LIVE_POOL_DAILY_MINUTES, "invalid_daily_pool_minutes"),
+    pilotTotalMs: proEnabled ? undefined : readMinutes(env.EVA_LIVE_PILOT_TOTAL_MINUTES, "invalid_pilot_total_minutes"),
+    pilotEndsAtMs: proEnabled ? Infinity : pilotEndsAtMs,
     requireAppCheck: env.EVA_LIVE_REQUIRE_APP_CHECK === "true",
   };
 }
@@ -87,8 +88,10 @@ function listen() {
     enabled, port, projectId, accounts, proEnabled, requireAppCheck, poolDailyMs, pilotTotalMs, pilotEndsAtMs, quotaBucket,
   } = configuration;
   const app = enabled ? initializeApp({ projectId }) : undefined;
-  const authorize = createVoiceAccess({ accounts, firestore: proEnabled ? getFirestore(app) : undefined });
-  const limits = { poolDailyMs, pilotTotalMs, pilotEndsAtMs, unlimitedUid: configuration.unlimitedUid };
+  const authorize = createVoiceAccess({
+    accounts, unlimitedUid: configuration.unlimitedUid, proEnabled,
+  });
+  const limits = { proEnabled, poolDailyMs, pilotTotalMs, pilotEndsAtMs, unlimitedUid: configuration.unlimitedUid };
   let quota;
   let notes;
   if (enabled && quotaBucket) {
@@ -129,7 +132,7 @@ function listen() {
       } catch {
         return {};
       }
-      return authorize(auth.uid);
+      return authorize(auth.uid, token);
     },
     report: (event, timing) => console.info(JSON.stringify({ event, ...timing })),
   });

@@ -161,3 +161,29 @@ test("Pro reservations respect shared limits and cannot outlast subscription exp
   assert.equal(other.durationMs, 3_000);
   assert.deepEqual(await quota.reserve("third", { proUntilMs: time + 60_000 }), { code: "quota" });
 });
+
+test("production isolates Pro minutes and the owner's unlimited calls from the pilot", async () => {
+  let time = Date.UTC(2026, 11, 20);
+  const quota = createFirestoreQuota(fakeFirestore(), {
+    proEnabled: true, unlimitedUid: "owner", now: () => time,
+    poolDailyMs: 1_000, pilotTotalMs: 1_000, pilotEndsAtMs: 2_000,
+  });
+  const paid = { proUntilMs: Date.UTC(2027, 1, 1), extendedSession: true };
+  assert.deepEqual(await quota.reserve("free"), { code: "pro_required" });
+  for (let i = 0; i < 6; i++) {
+    const call = await quota.reserve("paid", paid);
+    assert.equal(call.durationMs, 300_000);
+    time += call.durationMs;
+    await call.release();
+  }
+  assert.deepEqual(await quota.reserve("paid", paid), { code: "quota" });
+  assert.equal((await quota.reserve("other", paid)).durationMs, 300_000);
+  const owner = await quota.reserve("owner", { extendedSession: true });
+  assert.equal(owner.unlimited, true);
+  assert.equal(owner.durationMs, 600_000);
+  assert.deepEqual(await quota.reserve("owner"), { code: "busy" });
+  time = Date.UTC(2027, 0, 1);
+  assert.equal((await quota.reserve("paid", paid)).durationMs, 300_000);
+  assert.equal((await quota.reserve("ending", { proUntilMs: time + 2000 })).durationMs, 2000);
+  assert.deepEqual(await quota.reserve("expired", { proUntilMs: time }), { code: "pro_required" });
+});

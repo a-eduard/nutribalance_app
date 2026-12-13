@@ -3,6 +3,7 @@ import 'dart:math' as math;
 
 import 'package:cloud_functions/cloud_functions.dart';
 import 'package:firebase_auth/firebase_auth.dart';
+import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_rustore_pay/api/flutter_rustore_pay_client.dart';
 import 'package:flutter_rustore_pay/api/purchase_event_listener.dart';
@@ -11,6 +12,7 @@ import 'package:flutter_rustore_pay/model/product.dart';
 import 'package:flutter_rustore_pay/model/product_subscription_info.dart';
 import 'package:flutter_rustore_pay/model/product_type.dart';
 import 'package:flutter_rustore_pay/model/purchase.dart';
+import 'package:flutter_rustore_pay/model/purchase_result.dart';
 import 'package:flutter_rustore_pay/model/purchase_availability.dart';
 import 'package:flutter_rustore_pay/model/ru_store_exception.dart';
 import 'package:flutter_rustore_pay/model/user_authorization_status.dart';
@@ -27,6 +29,7 @@ enum SubscriptionOutcome {
     'Проверка покупки ещё не завершена. Нажмите «Восстановить покупки» через несколько минут.',
   ),
   cancelled('Оплата отменена.'),
+  rejected('Оплата отклонена. Можно попробовать ещё раз.'),
   checkPurchase(
     'Не удалось получить результат оплаты. Перед повтором нажмите «Восстановить покупки».',
   ),
@@ -135,7 +138,27 @@ String? subscriptionPeriodLabel(String isoDuration) {
 
 /// Оплата и восстановление доступа по подтверждённому сервером состоянию RuStore.
 class SubscriptionService {
-  SubscriptionService._();
+  SubscriptionService._([this._qaApp, this._qaCall]);
+  factory SubscriptionService.qa({
+    required FirebaseApp app,
+    required Future<Map<Object?, Object?>> Function(
+      String name,
+      Map<String, dynamic> parameters,
+    )
+    call,
+  }) {
+    if (!app.options.projectId.startsWith('demo-')) {
+      throw ArgumentError('Для проверки нужен локальный проект Firebase.');
+    }
+    return SubscriptionService._(app, call);
+  }
+
+  final FirebaseApp? _qaApp;
+  final Future<Map<Object?, Object?>> Function(
+    String name,
+    Map<String, dynamic> parameters,
+  )?
+  _qaCall;
   static final _instance = SubscriptionService._();
   factory SubscriptionService() => _instance;
 
@@ -161,7 +184,14 @@ class SubscriptionService {
   bool get _hasStore =>
       !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
   RuStorePayClient get _client => RuStorePayClient.instance;
-  String? get _userId => FirebaseAuth.instance.currentUser?.uid;
+  FirebaseAuth get _auth => _qaApp == null
+      ? FirebaseAuth.instance
+      : FirebaseAuth.instanceFor(app: _qaApp);
+  String? get _userId => _auth.currentUser?.uid;
+
+  void _event(String name, [Map<String, Object?> parameters = const {}]) {
+    if (_qaApp == null) Analytics.event(name, parameters);
+  }
 
   Future<Map<String, SubscriptionOffer>> offers(Set<String> productIds) async {
     if (!_hasStore) return {};
@@ -179,7 +209,7 @@ class SubscriptionService {
       }
       return offers;
     } catch (_) {
-      Analytics.event('purchase_catalog_unavailable');
+      _event('purchase_catalog_unavailable');
       return {};
     }
   }
@@ -193,17 +223,14 @@ class SubscriptionService {
     _busy = true;
     final key = _pendingKey(userId);
     final event = {'product_id': productId};
-    Analytics.event('purchase_attempt', event);
+    _event('purchase_attempt', event);
     try {
       if (await _preferences.getString(key) != null) {
         return SubscriptionOutcome.checkPurchase;
       }
       final availability = await _storeAvailability();
       if (availability != null) {
-        Analytics.event('purchase_sdk_error', {
-          ...event,
-          'reason': availability.name,
-        });
+        _event('purchase_sdk_error', {...event, 'reason': availability.name});
         return availability;
       }
 
@@ -218,10 +245,7 @@ class SubscriptionService {
           return SubscriptionOutcome.serverUnavailable;
         appUserId = id;
       } on FirebaseFunctionsException catch (error) {
-        Analytics.event('purchase_start_failed', {
-          ...event,
-          'reason': error.code,
-        });
+        _event('purchase_start_failed', {...event, 'reason': error.code});
         return error.code == 'unauthenticated'
             ? SubscriptionOutcome.appSignIn
             : SubscriptionOutcome.serverUnavailable;
@@ -233,68 +257,88 @@ class SubscriptionService {
         await _preferences.remove(key);
         return SubscriptionOutcome.appSignIn;
       }
-      final listener = _CheckoutListener(
+      final listener = SubscriptionCheckoutListener(
         productId,
+        event: _event,
         remember: (purchaseId) =>
             _preferences.setString(key, '$productId:$purchaseId'),
       );
+      final ProductPurchaseResult result;
       try {
-        final result = await _client.purchaseInteractor.purchase(
+        result = await _client.purchaseInteractor.purchase(
           productId,
           appUserId: appUserId,
           preferredPurchaseType: PreferredPurchaseType.oneStep,
           purchaseEventListener: listener,
         );
-        await listener.saved;
-        await _preferences.setString(key, '$productId:${result.purchaseId}');
-        if (_userId != userId) return SubscriptionOutcome.appSignIn;
-
-        final outcome = await _verify(
-          userId,
-          productId,
-          result.purchaseId,
-          invoiceId: result.invoiceId,
-        );
-        await _clearResolvedPending(key, outcome);
-        if (_userId != userId) return SubscriptionOutcome.appSignIn;
-        Analytics.event(
-          switch (outcome) {
-            SubscriptionOutcome.active => 'purchase_access_granted',
-            SubscriptionOutcome.pending => 'purchase_verification_pending',
-            _ => 'purchase_verification_error',
-          },
-          {...event, 'outcome': outcome.name},
-        );
-        return outcome;
-      } on RuStorePurchaseCancelledException {
-        await listener.saved;
-        await _preferences.remove(key);
-        Analytics.event('purchase_cancelled', event);
-        return SubscriptionOutcome.cancelled;
       } catch (error) {
         await listener.saved;
-        if (error case RuStoreProductPurchaseException(
-          purchaseId: final String id,
-        ) when id.isNotEmpty) {
-          await _preferences.setString(key, '$productId:$id');
+        final errorId = switch (error) {
+          RuStoreProductPurchaseException(purchaseId: final String id) => id,
+          RuStorePurchaseCancelledException(purchaseId: final String id) => id,
+          _ => '',
+        };
+        final purchaseId = errorId.isEmpty ? listener.purchaseId : errorId;
+        if (purchaseId.isNotEmpty) {
+          await _preferences.setString(key, '$productId:$purchaseId');
         }
-        Analytics.event('purchase_sdk_error', {
-          ...event,
-          'reason': _sdkError(error),
-        });
-        if (error is RuStoreUserUnauthorizedException)
+
+        final storeOutcome = listener.rejected(purchaseId)
+            ? SubscriptionOutcome.rejected
+            : purchaseId.isEmpty
+            ? null
+            : await _closedCheckout(productId, purchaseId);
+        if (storeOutcome != null) {
+          await _preferences.remove(key);
+          _event('purchase_sdk_error', {...event, 'reason': storeOutcome.name});
+          return storeOutcome;
+        }
+
+        if (error is RuStorePurchaseCancelledException &&
+            purchaseId.isEmpty &&
+            !listener.paymentStarted) {
+          await _preferences.remove(key);
+          _event('purchase_cancelled', event);
+          return SubscriptionOutcome.cancelled;
+        }
+
+        _event('purchase_sdk_error', {...event, 'reason': _sdkError(error)});
+        if (error is RuStoreUserUnauthorizedException) {
           return SubscriptionOutcome.storeSignIn;
+        }
         if (error is RuStoreNotInstalledException ||
             error is RuStoreOutdatedException) {
           return SubscriptionOutcome.storeMissing;
         }
         return SubscriptionOutcome.checkPurchase;
       }
+
+      await listener.saved;
+      await _preferences.setString(key, '$productId:${result.purchaseId}');
+      if (_userId != userId) return SubscriptionOutcome.appSignIn;
+      if (_qaApp != null && !result.sandbox) {
+        return SubscriptionOutcome.support;
+      }
+
+      final outcome = await _verify(
+        userId,
+        productId,
+        result.purchaseId,
+        invoiceId: result.invoiceId,
+      );
+      await _clearResolvedPending(key, outcome);
+      if (_userId != userId) return SubscriptionOutcome.appSignIn;
+      _event(
+        switch (outcome) {
+          SubscriptionOutcome.active => 'purchase_access_granted',
+          SubscriptionOutcome.pending => 'purchase_verification_pending',
+          _ => 'purchase_verification_error',
+        },
+        {...event, 'outcome': outcome.name},
+      );
+      return outcome;
     } catch (_) {
-      Analytics.event('purchase_start_failed', {
-        ...event,
-        'reason': 'local_or_network',
-      });
+      _event('purchase_start_failed', {...event, 'reason': 'local_or_network'});
       return SubscriptionOutcome.serverUnavailable;
     } finally {
       _busy = false;
@@ -310,10 +354,10 @@ class SubscriptionService {
     _busy = true;
     try {
       final result = await _restore(userId, productIds);
-      Analytics.event('purchase_restore', {'outcome': result.name});
+      _event('purchase_restore', {'outcome': result.name});
       return result;
     } catch (_) {
-      Analytics.event('purchase_restore', {
+      _event('purchase_restore', {
         'outcome': SubscriptionOutcome.serverUnavailable.name,
       });
       return SubscriptionOutcome.serverUnavailable;
@@ -330,6 +374,7 @@ class SubscriptionService {
     var active = false;
     var needsSupport = false;
     final unknownCheckouts = <String>[];
+    final closedCheckoutIds = <String>{};
     for (final key in _relevantPendingKeys(userId, products)) {
       final saved = await _preferences.getString(key);
       if (saved == null) continue;
@@ -339,7 +384,14 @@ class SubscriptionService {
         unknownCheckouts.add(key);
         continue;
       }
-      final outcome = await _verify(userId, parts.first, parts.last);
+      var outcome = await _verify(userId, parts.first, parts.last);
+      if (outcome == SubscriptionOutcome.pending) {
+        final closed = await _closedCheckout(parts.first, parts.last);
+        if (closed != null) {
+          closedCheckoutIds.add(parts.last);
+          outcome = closed;
+        }
+      }
       await _clearResolvedPending(key, outcome);
       active |= outcome == SubscriptionOutcome.active;
       pending |= outcome == SubscriptionOutcome.pending;
@@ -379,7 +431,10 @@ class SubscriptionService {
     final legacy = await legacyQuery;
     for (final item
         in (purchases ?? const []).whereType<SubscriptionPurchase>().where(
-          (item) => products.contains(item.productId),
+          (item) =>
+              products.contains(item.productId) &&
+              !closedCheckoutIds.contains(item.purchaseId) &&
+              subscriptionStatusAfterFailure(item.status) == null,
         )) {
       final outcome = await _verify(
         userId,
@@ -420,6 +475,26 @@ class SubscriptionService {
         : SubscriptionOutcome.appSignIn;
   }
 
+  Future<SubscriptionOutcome?> _closedCheckout(
+    String productId,
+    String purchaseId,
+  ) async {
+    try {
+      final purchase = await _client.purchaseInteractor
+          .getPurchase(purchaseId)
+          .timeout(_sdkTimeout);
+      if (purchase is! SubscriptionPurchase ||
+          purchase.productId != productId ||
+          purchase.purchaseId != purchaseId) {
+        return null;
+      }
+      return subscriptionStatusAfterFailure(purchase.status);
+    } catch (_) {
+      // A lookup failure leaves the payment available for recovery.
+      return null;
+    }
+  }
+
   Future<List<T>?> _readStore<T>(Future<List<T>> Function() read) async {
     try {
       return await read().timeout(_sdkTimeout);
@@ -454,6 +529,8 @@ class SubscriptionService {
     String name, {
     Map<String, dynamic> event = const {},
   }) async {
+    final qaCall = _qaCall;
+    if (qaCall != null) return qaCall(name, event);
     final response = await FirebaseFunctions.instance
         .httpsCallable(
           name,
@@ -502,20 +579,21 @@ class SubscriptionService {
     }
   }
 
-  static String _pendingKey(String userId) =>
-      'rustore_pending_${userId}_premium';
+  String _pendingKey(String userId) => _qaApp == null
+      ? 'rustore_pending_${userId}_premium'
+      : 'rustore_qa_pending_${userId}_premium';
 
-  static Set<String> _relevantPendingKeys(
-    String userId,
-    Set<String> products,
-  ) => products.isEmpty ? const {} : {_pendingKey(userId)};
+  Set<String> _relevantPendingKeys(String userId, Set<String> products) =>
+      products.isEmpty ? const {} : {_pendingKey(userId)};
 
   Future<void> _clearResolvedPending(
     String key,
     SubscriptionOutcome outcome,
   ) async {
     if (outcome == SubscriptionOutcome.active ||
-        outcome == SubscriptionOutcome.inactive) {
+        outcome == SubscriptionOutcome.inactive ||
+        outcome == SubscriptionOutcome.cancelled ||
+        outcome == SubscriptionOutcome.rejected) {
       await _preferences.remove(key);
     }
   }
@@ -553,31 +631,85 @@ class SubscriptionService {
   };
 }
 
-class _CheckoutListener implements PurchaseEventListener {
-  _CheckoutListener(this.productId, {required this.remember});
+@visibleForTesting
+SubscriptionOutcome? subscriptionStatusAfterFailure(PurchaseStatus status) =>
+    switch (status) {
+      SubscriptionPurchaseStatus.rejected => SubscriptionOutcome.rejected,
+      SubscriptionPurchaseStatus.cancelled => SubscriptionOutcome.cancelled,
+      SubscriptionPurchaseStatus.expired ||
+      SubscriptionPurchaseStatus.terminated ||
+      SubscriptionPurchaseStatus.closed => SubscriptionOutcome.inactive,
+      _ => null,
+    };
+
+@visibleForTesting
+class SubscriptionCheckoutListener implements PurchaseEventListener {
+  SubscriptionCheckoutListener(
+    this.productId, {
+    required this.remember,
+    required this.event,
+  });
 
   final String productId;
   final Future<void> Function(String) remember;
+  final void Function(String, Map<String, Object?>) event;
   Future<void> saved = Future.value();
+  String purchaseId = '';
+  String? _lastRejectedId;
+  String _activeInvoiceId = '';
+  bool _completed = false;
+  bool paymentStarted = false;
+
+  bool rejected(String checkoutId) =>
+      _lastRejectedId != null &&
+      (checkoutId.isEmpty ||
+          _lastRejectedId!.isEmpty ||
+          _lastRejectedId == checkoutId);
 
   @override
   void onPurchaseCreated(String purchaseId, String invoiceId) {
-    if (purchaseId.isNotEmpty) {
-      saved = remember(purchaseId).catchError((Object _) {});
-    }
-    Analytics.event('purchase_created', {'product_id': productId});
+    _lastRejectedId = null;
+    _activeInvoiceId = invoiceId;
+    _completed = false;
+    _remember(purchaseId);
+    event('purchase_created', {'product_id': productId});
   }
 
   @override
   void onPaymentStarted(String purchaseId, String invoiceId) {
-    Analytics.event('purchase_payment_started', {'product_id': productId});
+    paymentStarted = true;
+    _activeInvoiceId = invoiceId;
+    _completed = false;
+    _lastRejectedId = null;
+    _remember(purchaseId);
+    event('purchase_payment_started', {'product_id': productId});
   }
 
   @override
-  void onPaymentCompleted(String purchaseId, String invoiceId) {}
+  void onPaymentCompleted(String purchaseId, String invoiceId) {
+    paymentStarted = true;
+    _completed = true;
+    _lastRejectedId = null;
+    _remember(purchaseId);
+  }
 
   @override
-  void onPaymentFailed(String purchaseId, String invoiceId) {}
+  void onPaymentFailed(String purchaseId, String invoiceId) {
+    if (_completed ||
+        (invoiceId.isNotEmpty &&
+            _activeInvoiceId.isNotEmpty &&
+            invoiceId != _activeInvoiceId)) {
+      return;
+    }
+    _remember(purchaseId);
+    _lastRejectedId = this.purchaseId;
+  }
+
+  void _remember(String id) {
+    if (id.isEmpty || id == purchaseId) return;
+    purchaseId = id;
+    saved = saved.then((_) => remember(id)).catchError((Object _) {});
+  }
 
   @override
   void onPurchaseCancelled(String purchaseId, String invoiceId) {}

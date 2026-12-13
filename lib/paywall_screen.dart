@@ -197,7 +197,7 @@ class _PaywallScreenState extends State<PaywallScreen> {
       } else {
         if (result == SubscriptionOutcome.pending || result == SubscriptionOutcome.checkPurchase) {
           setState(() => _awaitingRestore = true);
-        } else if (result == SubscriptionOutcome.inactive || result == SubscriptionOutcome.cancelled) {
+        } else if (result == SubscriptionOutcome.inactive || result == SubscriptionOutcome.cancelled || result == SubscriptionOutcome.rejected) {
           setState(() => _awaitingRestore = false);
         }
         EvaSnack.show(context, result.message, type: EvaSnackType.info);

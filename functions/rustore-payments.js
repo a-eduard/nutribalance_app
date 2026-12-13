@@ -300,6 +300,21 @@ function createPayments(db) {
   }
 
   const handlers = {};
+  handlers.evaVoiceEntitlement = makeCall(async (uid) => {
+    const snapshot = await purchases.where("uid", "==", uid)
+      .select("verified", "sandbox", "access", "active", "expiresAtMs", "source")
+      .get();
+    const now = Date.now();
+    let proUntilMs = 0;
+    for (const doc of snapshot.docs) {
+      const purchase = doc.data();
+      if (!isManagedPurchase(purchase, false) || purchase.active !== true || purchase.access !== "pro" ||
+          !Number.isSafeInteger(purchase.expiresAtMs) || purchase.expiresAtMs <= now) continue;
+      proUntilMs = Math.max(proUntilMs, purchase.expiresAtMs);
+    }
+    return { uid, proUntilMs };
+  }, false);
+
   handlers.startRuStorePayPurchase = makeCall(async (uid, data) => {
     if (!CHECKOUT_PRODUCTS.has(data.productId)) {
       throw new HttpsError("invalid-argument", "Тариф недоступен для оформления.");

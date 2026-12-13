@@ -1,6 +1,10 @@
 "use strict";
 
 const { createPrivateKey, sign } = require("node:crypto");
+const { readFileSync } = require("node:fs");
+const { Agent } = require("node:https");
+const { join } = require("node:path");
+const { rootCertificates } = require("node:tls");
 
 const HOST = "https://public-api-m.rustore.ru";
 const PACKAGE = "com.eduard.nutribalance";
@@ -14,7 +18,23 @@ class RuStoreApiError extends Error {
   }
 }
 
-function createRuStoreApi(getConfig, fetchRequest = fetch) {
+// Trust the Russian CA only on this transport. Keep normal TLS and hostname checks.
+const ruStoreAgent = new Agent({
+  keepAlive: true,
+  ca: [...rootCertificates, readFileSync(join(__dirname, "root_cert.txt.crt"), "utf8")],
+});
+
+async function requestRuStore(url, { method, headers, body, signal }) {
+  const axios = require("axios");
+  const response = await axios({
+    url, method, headers, data: body, signal,
+    httpsAgent: ruStoreAgent, maxRedirects: 0, proxy: false,
+    validateStatus: () => true, responseType: "json",
+  });
+  return { status: response.status, json: async () => response.data };
+}
+
+function createRuStoreApi(getConfig, fetchRequest = requestRuStore) {
   let token;
   let tokenRequest;
 

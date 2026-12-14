@@ -8,6 +8,7 @@ import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 
 import '../theme/eva_colors.dart';
+import '../widgets/admin_purchase_card.dart';
 import '../widgets/eva_ui.dart';
 
 class AdminStatsScreen extends StatefulWidget {
@@ -22,18 +23,6 @@ class _AdminStatsScreenState extends State<AdminStatsScreen> {
   String? _error;
   bool _loading = true;
   Future<Map<String, dynamic>?>? _voiceStats;
-
-  static const Map<String, String> _productNames = {
-    'eva_sub_1_month': 'Месяц',
-    'eva_sub_1_month_promo': 'Месяц (промо)',
-    'eva_sub_1_year': 'Год',
-    'eva_sub_1_year_promo': 'Год (промо)',
-    'eva_pro_month': 'Месяц · 449',
-    'eva_pro_month_promo': 'Месяц · промо',
-    'eva_pro_year': 'Год · 2 990',
-    'eva_pro_year_promo': 'Год · промо',
-    'specialist_chat_monthly': 'Чат со специалистом',
-  };
 
   @override
   void initState() {
@@ -110,7 +99,7 @@ class _AdminStatsScreenState extends State<AdminStatsScreen> {
       body: EvaBackground(
         child: _loading
             ? _buildLoading()
-            : _error != null && _data == null
+            : _error != null
                 ? EvaEmptyState(icon: Icons.insights_rounded, title: 'Ой…', subtitle: _error, actionLabel: 'Повторить', onAction: _load)
                 : RefreshIndicator(
                     onRefresh: _load,
@@ -123,7 +112,7 @@ class _AdminStatsScreenState extends State<AdminStatsScreen> {
                         const SizedBox(height: 16),
                         _buildFunnel(theme),
                         const SizedBox(height: 16),
-                        _buildPurchases(theme),
+                        AdminPurchaseCard(stats: _map('purchases')),
                         const SizedBox(height: 16),
                         _buildAiCosts(theme),
                         const SizedBox(height: 16),
@@ -252,14 +241,13 @@ class _AdminStatsScreenState extends State<AdminStatsScreen> {
       ('Сканировали еду', _n(f, 'usedScan'), ''),
       ('Исчерпали 3 скана', _n(f, 'scanLimit'), 'видели пейвол'),
       ('Активировали START3', _n(f, 'trialStart3'), 'пробный период'),
-      ('Premium когда-либо', _n(f, 'premiumEver'), 'включая промо'),
-      ('Premium сейчас', _n(f, 'premiumActive'), ''),
+      ('Premium сейчас', _n(f, 'premiumActive'), 'включая бесплатный доступ'),
     ];
     return EvaCard(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const EvaOverline('Путь до оплаты'),
+          const EvaOverline('Использование приложения'),
           const SizedBox(height: 4),
           Text('Доля — от всех зарегистрированных', style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant)),
           const SizedBox(height: 14),
@@ -305,35 +293,6 @@ class _AdminStatsScreenState extends State<AdminStatsScreen> {
     );
   }
 
-  Widget _buildPurchases(ThemeData theme) {
-    final p = _map('purchases');
-    final Map<String, dynamic> byProduct = p['byProduct'] is Map ? Map<String, dynamic>.from(p['byProduct'] as Map) : {};
-    return EvaCard(
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          const EvaOverline('Покупки RuStore'),
-          const SizedBox(height: 12),
-          Row(children: [
-            Expanded(child: _kv(theme, _fmt(_n(p, 'total')), 'всего')),
-            Expanded(child: _kv(theme, _fmt(_n(p, 'last30')), 'за 30 дней')),
-          ]),
-          if (byProduct.isNotEmpty) ...[
-            const SizedBox(height: 12),
-            for (final e in byProduct.entries)
-              Padding(
-                padding: const EdgeInsets.only(top: 4),
-                child: Row(children: [
-                  Expanded(child: Text(_productNames[e.key] ?? e.key, style: theme.textTheme.bodyMedium)),
-                  Text(_fmt(evaInt(e.value)), style: theme.textTheme.titleSmall),
-                ]),
-              ),
-          ],
-        ],
-      ),
-    );
-  }
-
   static const Map<String, String> _aiNames = {
     'chat_text': 'Чат с Евой (текст)',
     'chat_text_ds': 'Чат с Евой (DeepSeek)',
@@ -356,7 +315,11 @@ class _AdminStatsScreenState extends State<AdminStatsScreen> {
   }
 
   Widget _buildPremiumUsers(ThemeData theme) {
-    final List users = _data?['premiumUsers'] is List ? _data!['premiumUsers'] as List : const [];
+    if (_data?['premiumUsersAvailable'] == false || _data?['premiumUsers'] is! List) {
+      return const EvaCard(child: Text('Нет данных об активном Premium'));
+    }
+    final current = _map('purchases')['schemaVersion'] == 2;
+    final users = _data!['premiumUsers'] as List;
     return EvaCard(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -371,7 +334,7 @@ class _AdminStatsScreenState extends State<AdminStatsScreen> {
                 Text('${raw['name']}${raw['owner'] == true ? ' (это ты)' : ''}  ${raw['email'] ?? ''}',
                     maxLines: 1, overflow: TextOverflow.ellipsis, style: theme.textTheme.titleSmall),
                 Text(
-                  '${raw['source']}${evaInt(raw['until']) > 0 ? ' · до ${DateFormat('d MMM yyyy', 'ru').format(DateTime.fromMillisecondsSinceEpoch(evaInt(raw['until'])))}' : ''}',
+                  '${current ? raw['source'] ?? 'Источник не проверен' : 'Источник не проверен'}${evaInt(raw['until']) > 0 ? ' · до ${DateFormat('d MMM yyyy', 'ru').format(DateTime.fromMillisecondsSinceEpoch(evaInt(raw['until'])))}' : ''}',
                   style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
                 ),
               ]),

@@ -33,6 +33,7 @@ const { applyCareAssessments, buildCareContext } = require("./cosmetic-care");
 const { createWelcomeDelivery } = require("./welcome-delivery");
 
 const { readVoiceStats } = require("./voice-stats");
+const { summarizePurchases, unavailablePurchases, premiumSource } = require("./admin-purchase-stats");
 
 initializeApp();
 
@@ -958,7 +959,7 @@ async function safeCount(query) {
   }
 }
 
-async function computeStats() {
+async function computeStats({ snapshotOnly = false } = {}) {
   const now = Date.now();
   const startTodayMsk = Math.floor((now + MSK_OFFSET_MS) / DAY_MS) * DAY_MS - MSK_OFFSET_MS;
 
@@ -1010,27 +1011,22 @@ async function computeStats() {
     safeCount(users.where("usedPromoCodes", "array-contains", "START3")),
   ]);
 
-  let premiumActive = 0, premiumEver = 0;
-  try {
-    const pro = await users.where("isPro", "==", true).select("isPro", "proUntil").get();
-    premiumEver = pro.size;
-    pro.forEach((d) => { if (isProActive(d.data())) premiumActive++; });
-  } catch (e) {
-    console.warn("[adminStats] premium:", e && e.message);
-  }
-
-  let purchasesTotal = null, purchases30 = null;
-  const purchasesByProduct = {};
-  try {
-    purchasesTotal = await safeCount(db.collection("purchases"));
-    const p30 = await db.collection("purchases").where("createdAt", ">=", Timestamp.fromMillis(now - 30 * DAY_MS)).get();
-    purchases30 = p30.size;
-    p30.forEach((d) => {
-      const id = String(d.data().productId || "unknown");
-      purchasesByProduct[id] = (purchasesByProduct[id] || 0) + 1;
-    });
-  } catch (e) {
-    console.warn("[adminStats] purchases:", e && e.message);
+  let report = unavailablePurchases();
+  if (!snapshotOnly) {
+    try {
+      const [orders, invoices] = await Promise.all([
+        db.collection("purchases").select("uid", "purchaseId", "productId", "verified", "sandbox", "source",
+          "status", "active", "expiresAtMs", "invoiceSequence").get(),
+        db.collection("rustore_payment_events").select("purchaseId", "productId", "invoiceStatus", "currency",
+          "amount", "firstSeenAt", "invoiceSequence").get(),
+      ]);
+      report = summarizePurchases(
+        orders.docs.map((d) => ({ ...d.data(), id: d.id })),
+        invoices.docs.map((d) => d.data()), now, SUPPORT_ADMIN_UID,
+      );
+    } catch (e) {
+      console.warn("[adminStats] purchases:", e?.code || "unavailable");
+    }
   }
 
   // --- Расходы на ИИ (ai_usage, последние 7 дней МСК) ---
@@ -1067,45 +1063,41 @@ async function computeStats() {
   }
 
   // --- Кто сейчас с Premium и откуда ---
-  const premiumUsers = [];
+  let premiumUsers = [], premiumActive = null, premiumEver = null;
   try {
-    const [proSnap, purSnap] = await Promise.all([
-      db.collection("users").where("isPro", "==", true).get(),
-      db.collection("purchases").get(),
-    ]);
-    const bought = {};
-    purSnap.forEach((d) => {
-      const p = d.data();
-      if (p.uid) (bought[p.uid] = bought[p.uid] || []).push(String(p.productId || "?") + (p.verified ? "" : " (не проверена RuStore)"));
-    });
-    proSnap.forEach((d) => {
-      const u = d.data();
-      if (!isProActive(u)) return;
-      const promos = Array.isArray(u.usedPromoCodes) ? u.usedPromoCodes : [];
-      const source = bought[d.id] ? `покупка: ${bought[d.id].join(", ")}`
-        : promos.length ? `промокод: ${promos.join(", ")}`
-          : u.referredBy || toInt(u.referralRewards) > 0 ? "пригласи подругу"
-            : "выдан вручную / пробный";
-      premiumUsers.push({
+    const fields = ["isPro", "proUntil"];
+    if (!snapshotOnly) fields.push("name", "email", "usedPromoCodes", "referredBy", "referralRewards");
+    const pro = await users.where("isPro", "==", true).select(...fields).get();
+    const active = [];
+    let count = 0;
+    for (const doc of pro.docs) {
+      const u = doc.data();
+      if (!isProActive(u)) continue;
+      count++;
+      if (snapshotOnly) continue;
+      const until = tsToMs(u.proUntil);
+      active.push({
         name: String(u.name || "—").slice(0, 40),
         email: String(u.email || "").slice(0, 60),
-        until: tsToMs(u.proUntil),
-        source,
-        owner: d.id === SUPPORT_ADMIN_UID,
+        until,
+        source: premiumSource(report, doc.id, u, until),
+        owner: doc.id === SUPPORT_ADMIN_UID,
       });
-    });
-    premiumUsers.sort((a, b) => b.until - a.until);
+    }
+    premiumUsers = active.sort((a, b) => b.until - a.until);
+    premiumActive = count;
+    premiumEver = pro.size;
   } catch (e) {
-    console.warn("[adminStats] premiumUsers:", e && e.message);
+    console.warn("[adminStats] premiumUsers:", e?.code || "unavailable");
   }
 
   return {
     generatedAt: now,
     ai,
-    premiumUsers,
+    premiumUsers, premiumUsersAvailable: !snapshotOnly && premiumActive !== null,
     users: { total, dau, wau, mau, newToday, new7, new30, profiles },
     funnel: { registered: total, onboarded, usedEva, evaLimit, usedScan, scanLimit, trialStart3, premiumEver, premiumActive },
-    purchases: { total: purchasesTotal, last30: purchases30, byProduct: purchasesByProduct },
+    purchases: report.purchases,
     registrations,
   };
 }
@@ -1119,7 +1111,7 @@ async function saveDailySnapshot(stats) {
     mau: stats.users.mau,
     total: stats.users.total,
     newToday: stats.users.newToday,
-    premiumActive: stats.funnel.premiumActive,
+    ...(stats.funnel.premiumActive === null ? {} : { premiumActive: stats.funnel.premiumActive }),
     updatedAt: FieldValue.serverTimestamp(),
   }, { merge: true });
 }
@@ -1158,7 +1150,7 @@ exports.adminVoiceStats = onCall({
 
 /** Каждый день в 23:55 по Москве сохраняем снимок — из них строится график активности. */
 exports.dailyStatsSnapshot = onSchedule({ schedule: "55 23 * * *", timeZone: "Europe/Moscow", timeoutSeconds: 300, memory: "512MiB" }, async () => {
-  const stats = await computeStats();
+  const stats = await computeStats({ snapshotOnly: true });
   await saveDailySnapshot(stats);
 });
 
